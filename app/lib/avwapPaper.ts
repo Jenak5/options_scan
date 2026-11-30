@@ -26,6 +26,28 @@ import { schwabOptionSymbol } from "@/app/lib/optionSymbol";
 export const AVWAP_SYMBOLS = ["SPY", "IWM", "QQQ", "NVDA", "AAPL", "TSLA", "PLTR", "META", "MU"] as const;
 export type AvwapSymbol = (typeof AVWAP_SYMBOLS)[number];
 
+/**
+ * META and MU list puts in $2.50 steps ($5 further out). The nearest dollar
+ * often is not a listed strike, and the at-the-money put is over the debit cap.
+ * Only these names walk down the real chain. The other seven stay on atmStrike.
+ */
+export const AVWAP_LISTED_PUT_SYMBOLS = ["META", "MU"] as const;
+/** ATM plus lower strikes examined on the chosen expiry. */
+export const AVWAP_LISTED_STRIKE_LIMIT = 10;
+/** Stop when a lower strike is more than this far below spot. */
+export const AVWAP_LISTED_MAX_OTM_FRACTION = 0.2;
+/** Stop when the chain sent a delta this close to zero. */
+export const AVWAP_LISTED_MIN_ABS_DELTA = 0.05;
+/**
+ * Nearest strikes requested on the put chain. Tastytrade keeps this many
+ * closest strikes, so 24 leaves room for 10 steps below the money.
+ */
+export const AVWAP_LISTED_CHAIN_STRIKE_COUNT = 24;
+
+export function usesListedPutWalk(symbol: string): boolean {
+  return symbol === "META" || symbol === "MU";
+}
+
 /** RESULTS.md: "the last gap of more than 1%". A gap equal to 1% is not a gap day. */
 export const AVWAP_GAP_FRACTION = 0.01;
 
@@ -328,6 +350,85 @@ export function avwapContractCount(ask: number, budget: number = AVWAP_BUDGET_DO
   return fit * cost <= budget + 1e-6 ? fit : 0;
 }
 
+export interface ListedPutPick {
+  quote: AvwapMark | null;
+  /** Why no contract was chosen. Empty when quote is set. */
+  reason: string;
+}
+
+/**
+ * Nearest listed put on the expiry nearest 7 days (5–10), then lower listed
+ * strikes on that expiry until one contract's ask × 100 is within the cap.
+ * At most AVWAP_LISTED_STRIKE_LIMIT strikes. A strike more than
+ * AVWAP_LISTED_MAX_OTM_FRACTION below spot, or a delta closer to zero than
+ * AVWAP_LISTED_MIN_ABS_DELTA, ends the walk.
+ */
+export function chooseAffordableListedPut(
+  quotes: readonly AvwapMark[],
+  spot: number,
+  today: string,
+): ListedPutPick {
+  if (!(spot > 0) || !Number.isFinite(spot)) {
+    return { quote: null, reason: "no underlying price for the at-the-money strike" };
+  }
+  const order = expiryCandidates(today, AVWAP_PRIMARY_DTE_MIN, AVWAP_PRIMARY_DTE_MAX, AVWAP_PRIMARY_DTE_TARGET);
+  let expiration: string | null = null;
+  for (let i = 0; i < order.length; i++) {
+    if (quotes.some((quote) => quote.expiration === order[i] && listedPutUsable(quote))) {
+      expiration = order[i];
+      break;
+    }
+  }
+  if (!expiration) return { quote: null, reason: "no listed put in the 5–10 day window" };
+  const byStrike = new Map<number, AvwapMark>();
+  for (let i = 0; i < quotes.length; i++) {
+    const quote = quotes[i];
+    if (quote.expiration !== expiration || !listedPutUsable(quote)) continue;
+    const key = Math.round(quote.strike * 1000) / 1000;
+    if (!byStrike.has(key)) byStrike.set(key, quote);
+  }
+  const strikes = Array.from(byStrike.keys()).sort((a, b) => a - b);
+  if (strikes.length === 0) return { quote: null, reason: "no listed put in the 5–10 day window" };
+  let atm = 0;
+  let best = Math.abs(strikes[0] - spot);
+  for (let i = 1; i < strikes.length; i++) {
+    const dist = Math.abs(strikes[i] - spot);
+    if (dist < best - 1e-9 || (Math.abs(dist - best) <= 1e-9 && strikes[i] < strikes[atm])) {
+      best = dist;
+      atm = i;
+    }
+  }
+  let seen = 0;
+  for (let i = atm; i >= 0; i--) {
+    if (seen >= AVWAP_LISTED_STRIKE_LIMIT) break;
+    const strike = strikes[i];
+    const otm = (spot - strike) / spot;
+    if (otm > AVWAP_LISTED_MAX_OTM_FRACTION + 1e-9) break;
+    const quote = byStrike.get(strike);
+    if (!quote) continue;
+    if (extremeDelta(quote.delta)) break;
+    seen += 1;
+    const contracts = avwapContractCount(quote.ask);
+    if (contracts != null && contracts >= 1) return { quote, reason: "" };
+  }
+  return {
+    quote: null,
+    reason: `no listed put within ${AVWAP_LISTED_STRIKE_LIMIT} strikes of the money costs $${AVWAP_BUDGET_DOLLARS} or less`,
+  };
+}
+
+function listedPutUsable(quote: AvwapMark): boolean {
+  if (!(quote.strike > 0) || !Number.isFinite(quote.strike)) return false;
+  if (!Number.isFinite(quote.bid) || !Number.isFinite(quote.ask)) return false;
+  if (quote.bid < 0 || quote.ask <= 0 || quote.ask + 1e-9 < quote.bid) return false;
+  return /^\d{4}-\d{2}-\d{2}$/.test(quote.expiration);
+}
+
+function extremeDelta(delta: number | null | undefined): boolean {
+  if (delta == null || !Number.isFinite(delta)) return false;
+  return Math.abs(delta) < AVWAP_LISTED_MIN_ABS_DELTA;
+}
+
 /** (exit bid − entry ask) × 100 × contracts, minus $0.65 per contract per side. */
 export function avwapPnl(entryAsk: number, exitBid: number, contracts: number): number | null {
   if (!(entryAsk > 0) || !(exitBid >= 0) || !Number.isFinite(entryAsk) || !Number.isFinite(exitBid)) return null;
@@ -457,6 +558,8 @@ export interface AvwapMark {
   strike: number;
   bid: number;
   ask: number;
+  /** Present when the chain sent a delta. The dollar-strike path does not use it. */
+  delta?: number | null;
 }
 
 export interface AvwapMarket {
@@ -469,6 +572,11 @@ export interface AvwapMarket {
 
 export interface AvwapSnapshot extends AvwapMarket {
   quotes: readonly AvwapMark[];
+  /**
+   * Puts from the option chain. Set only for META and MU.
+   * Selection uses this list and ignores a nearest-dollar quote that is not listed.
+   */
+  listedPuts?: readonly AvwapMark[];
 }
 
 export interface AvwapQuoteRequest {
@@ -988,6 +1096,13 @@ function entryDecision(
   if (!setup.fresh) return decide("the latest cross below the anchored VWAP is older than this scan", anchorDate, gap);
   if (stopped) return decide("daily stop: two losing paper closes in a row", anchorDate, gap);
   if (setup.strike == null || setup.spot == null) return decide("no underlying price for the at-the-money strike", anchorDate, gap);
+  if (usesListedPutWalk(symbol)) {
+    const picked = chooseAffordableListedPut(snap.listedPuts ?? snap.quotes, setup.spot, today);
+    if (!picked.quote) return decide(picked.reason, anchorDate, gap);
+    const listed = openTrade(snap, setup, today, nowMs, picked.quote);
+    if (!listed) return decide(picked.reason, anchorDate, gap);
+    return decide(listedEntryNote(listed), anchorDate, gap, listed);
+  }
   const trade = openTrade(snap, setup, today, nowMs);
   if (!trade) {
     const priced = pickQuote(snap.quotes, today, AVWAP_PRIMARY_DTE_MIN, AVWAP_PRIMARY_DTE_MAX, AVWAP_PRIMARY_DTE_TARGET, setup.strike);
@@ -997,9 +1112,23 @@ function entryDecision(
   return decide(`paper entry, ${trade.contracts} contract${trade.contracts === 1 ? "" : "s"}`, anchorDate, gap, trade);
 }
 
-function openTrade(snap: AvwapSnapshot, setup: Setup, today: string, nowMs: number): AvwapPaperTrade | null {
+function listedEntryNote(trade: AvwapPaperTrade): string {
+  const noun = trade.contracts === 1 ? "contract" : "contracts";
+  const gap = trade.spot - trade.strike;
+  const points = money(Math.abs(gap));
+  const where = gap > 0.001 ? `$${points} below spot` : gap < -0.001 ? `$${points} above spot` : "at spot";
+  return `paper entry, ${trade.contracts} ${noun}, strike $${money(trade.strike)} is ${where}`;
+}
+
+function openTrade(
+  snap: AvwapSnapshot,
+  setup: Setup,
+  today: string,
+  nowMs: number,
+  chosen?: AvwapMark,
+): AvwapPaperTrade | null {
   if (!setup.signal || !setup.fresh || setup.strike == null || setup.spot == null) return null;
-  const quote = pickQuote(snap.quotes, today, AVWAP_PRIMARY_DTE_MIN, AVWAP_PRIMARY_DTE_MAX, AVWAP_PRIMARY_DTE_TARGET, setup.strike);
+  const quote = chosen ?? pickQuote(snap.quotes, today, AVWAP_PRIMARY_DTE_MIN, AVWAP_PRIMARY_DTE_MAX, AVWAP_PRIMARY_DTE_TARGET, setup.strike);
   if (!quote) return null;
   const contracts = avwapContractCount(quote.ask);
   if (contracts == null || contracts < 1) return null;
@@ -1008,11 +1137,12 @@ function openTrade(snap: AvwapSnapshot, setup: Setup, today: string, nowMs: numb
   const primary = liveWhatIf("target25-or-3d", "7 DTE, +25% or 3 trading days", quote, contracts);
   const altQuote = pickQuote(snap.quotes, today, AVWAP_ALT_DTE_MIN, AVWAP_ALT_DTE_MAX, AVWAP_ALT_DTE_TARGET, setup.strike);
   const alt = altLeg(altQuote, setup.strike);
+  const strike = chosen ? chosen.strike : setup.strike;
   return {
     id: `avwap-${snap.symbol}-${setup.signal.at}`,
     symbol: snap.symbol,
     putCall: "put",
-    strike: setup.strike,
+    strike,
     expiration: quote.expiration,
     dte,
     contracts,

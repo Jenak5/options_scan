@@ -5,9 +5,12 @@ import {
   AVWAP_DRAWDOWN_FLAG_DOLLARS,
   AVWAP_FEE_PER_SIDE,
   AVWAP_GAP_FRACTION,
+  AVWAP_LISTED_CHAIN_STRIKE_COUNT,
+  AVWAP_LISTED_STRIKE_LIMIT,
   AVWAP_PAPER_NOTE,
   AVWAP_SYMBOLS,
   advanceAvwapPaper,
+  chooseAffordableListedPut,
   anchorCovered,
   atmStrike,
   avwapContractCount,
@@ -33,6 +36,7 @@ import {
   avwapPaperSection,
   signalIsFresh,
   timeStopDue,
+  type AvwapMark,
   type AvwapPaperTrade,
   type AvwapSnapshot,
   type AvwapSymbol,
@@ -717,6 +721,147 @@ describe("META and MU", () => {
   });
 });
 
+describe("META and MU listed strikes", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    clearMemoryStoreForTests();
+  });
+
+  it("steps a $2.50 chain down to the first put at or under $875", () => {
+    const meta = withListedPuts("META", [
+      listedPut(520, 18),
+      listedPut(517.5, 16),
+      listedPut(515, 12),
+      listedPut(512.5, 9),
+      listedPut(510, 8.5),
+      listedPut(507.5, 4),
+    ]);
+    const metaResult = advanceAvwapPaper(emptyAvwapPaperBook(), [meta], DRY_NOW);
+    expect(metaResult.opened).toHaveLength(1);
+    expect(metaResult.opened[0]).toMatchObject({ symbol: "META", strike: 510, entryAsk: 8.5, putCall: "put", contracts: 1 });
+    expect(metaResult.opened[0].entryAsk * 100).toBeLessThanOrEqual(AVWAP_BUDGET_DOLLARS);
+    expect(metaResult.book.notes.META).toBe("paper entry, 1 contract, strike $510.00 is $8.00 below spot");
+    const metaAlert = formatAvwapPaperAlert(metaResult.opened[0]);
+    expect(metaAlert).not.toContain("below spot");
+    expect(metaAlert).toContain("<b>PAPER ONLY</b>");
+    expect(metaAlert).toContain("META <b>PUT</b>");
+    expect(metaAlert).toContain("at the ask");
+    expect(metaAlert).toContain("+50%");
+    expect(metaAlert).toContain("expiry-day final scan");
+
+    const mu = withListedPuts("MU", [
+      listedPut(95, 40),
+      listedPut(92.5, 31),
+      listedPut(90, 20),
+      listedPut(87.5, 12),
+      listedPut(85, 8.5),
+      listedPut(82.5, 4),
+    ]);
+    const muResult = advanceAvwapPaper(emptyAvwapPaperBook(), [mu], DRY_NOW);
+    expect(muResult.opened[0]).toMatchObject({ symbol: "MU", strike: 85, entryAsk: 8.5, contracts: 1 });
+    expect(muResult.book.notes.MU).toContain("below spot");
+    expect(formatAvwapPaperAlert(muResult.opened[0])).not.toContain("below spot");
+  });
+
+  it("skips when no listed put within 10 strikes is under $875", () => {
+    const strikes: AvwapMark[] = [];
+    for (let i = 0; i < AVWAP_LISTED_STRIKE_LIMIT; i++) {
+      strikes.push(listedPut(517.5 - i * 2.5, 16));
+    }
+    strikes.push(listedPut(517.5 - AVWAP_LISTED_STRIKE_LIMIT * 2.5, 2));
+    const result = advanceAvwapPaper(emptyAvwapPaperBook(), [withListedPuts("META", strikes)], DRY_NOW);
+    expect(result.opened).toHaveLength(0);
+    expect(result.book.notes.META).toBe("no listed put within 10 strikes of the money costs $875 or less");
+    const far = chooseAffordableListedPut([
+      listedPut(100, 20, "2026-11-19", -0.5),
+      listedPut(79, 2, "2026-11-19", -0.2),
+    ], 100, "2026-11-12");
+    expect(far.quote).toBeNull();
+    const tinyDelta = chooseAffordableListedPut([
+      listedPut(517.5, 16, "2026-11-19", -0.45),
+      listedPut(515, 2, "2026-11-19", -0.04),
+      listedPut(512.5, 1.5, "2026-11-19", -0.3),
+    ], 518, "2026-11-12");
+    expect(tinyDelta.quote).toBeNull();
+  });
+
+  it("keeps the expiry nearest 7 days and does not use a cheaper later expiry", () => {
+    const stuck = chooseAffordableListedPut([
+      listedPut(517.5, 16, "2026-11-19"),
+      listedPut(510, 2, "2026-11-20"),
+    ], 518, "2026-11-12");
+    expect(stuck.quote).toBeNull();
+    const later = chooseAffordableListedPut([
+      listedPut(515, 8, "2026-11-20"),
+    ], 518, "2026-11-12");
+    expect(later.quote).toMatchObject({ expiration: "2026-11-20", strike: 515, ask: 8 });
+  });
+
+  it("leaves the original seven names on the rounded dollar strike", () => {
+    for (const symbol of ["SPY", "IWM", "QQQ", "NVDA", "AAPL", "TSLA", "PLTR"] as const) {
+      const snap = drySnapshot(symbol, "enter");
+      const dollar = { ...snap.quotes[0], bid: 2, ask: 2.2 };
+      const cheaper = { ...dollar, strike: dollar.strike - 2.5, ask: 1, bid: 0.9 };
+      const result = advanceAvwapPaper(emptyAvwapPaperBook(), [{ ...snap, quotes: [dollar, cheaper], listedPuts: [cheaper] }], DRY_NOW);
+      expect(result.opened, symbol).toHaveLength(1);
+      expect(result.opened[0].strike, symbol).toBe(dollar.strike);
+      expect(result.opened[0].entryAsk, symbol).toBe(dollar.ask);
+      const noun = result.opened[0].contracts === 1 ? "contract" : "contracts";
+      expect(result.book.notes[symbol], symbol).toBe(`paper entry, ${result.opened[0].contracts} ${noun}`);
+      expect(formatAvwapPaperAlert(result.opened[0])).not.toContain("below spot");
+    }
+  });
+
+  it("loads the META chain on the scan and ignores a cheap unlisted dollar quote", async () => {
+    vi.stubEnv("TELEGRAM_WEBHOOK_SECRET", "");
+    vi.stubEnv("TELEGRAM_BOT_TOKEN", "");
+    vi.stubEnv("TELEGRAM_CHAT_ID", "");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("no network"));
+    const chains: string[] = [];
+    let text: string | null = null;
+    const sent: string[] = [];
+    const result = await runAvwapPaper(DRY_NOW, {
+      daily: async (symbol) => (symbol === "META" ? metaGapDays() : quietDaily()),
+      minutes: async (symbol) => (symbol === "META" ? crossBars(520) : []),
+      quotes: async (symbols) => {
+        const map = new Map<string, { bid: number; ask: number }>();
+        for (let i = 0; i < symbols.length; i++) map.set(normalizeOptionSymbol(symbols[i]), { bid: 2, ask: 2.2 });
+        return map;
+      },
+      chain: async (symbol) => {
+        chains.push(symbol);
+        return [
+          listedPut(520, 18),
+          listedPut(517.5, 16),
+          listedPut(515, 12),
+          listedPut(512.5, 9),
+          listedPut(510, 8.5),
+        ];
+      },
+      readBook: async () => text,
+      writeBook: async (change) => {
+        text = change(text);
+        return true;
+      },
+      send: async (message) => {
+        sent.push(message);
+        return true;
+      },
+    });
+    expect(chains).toEqual(["META"]);
+    expect(result.opened).toBe(1);
+    const stored = parseAvwapPaperBook(text);
+    expect(stored.trades[0]).toMatchObject({ symbol: "META", strike: 510, entryAsk: 8.5 });
+    expect(stored.notes.META).toContain("$8.00 below spot");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).not.toContain("below spot");
+    expect(sent[0]).toContain("META <b>PUT</b> $510.00");
+    expect(AVWAP_LISTED_CHAIN_STRIKE_COUNT).toBeGreaterThanOrEqual(AVWAP_LISTED_STRIKE_LIMIT);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe("AVWAP candle batch", () => {
   afterEach(() => {
     setAvwapHistoryReadersForTests(null);
@@ -831,6 +976,27 @@ function quietDaily(): CandleBar[] {
   return [
     bar("2026-11-11T14:00:00.000Z", 100, 101, 99, 100, 10),
     bar("2026-11-12T14:00:00.000Z", 100.4, 101, 100, 100.5, 10),
+  ];
+}
+
+function listedPut(strike: number, ask: number, expiration = "2026-11-19", delta: number | null = null): AvwapMark {
+  return { expiration, strike, bid: Math.max(0.05, ask - 0.1), ask, delta };
+}
+
+function withListedPuts(symbol: "META" | "MU", chain: readonly AvwapMark[]): AvwapSnapshot {
+  const base = drySnapshot(symbol);
+  const dollar = base.quotes[0];
+  return {
+    ...base,
+    quotes: [{ ...dollar, bid: 2, ask: 2.2 }],
+    listedPuts: chain,
+  };
+}
+
+function metaGapDays(): CandleBar[] {
+  return [
+    bar("2026-11-11T14:00:00.000Z", 500, 501, 499, 500, 10),
+    bar("2026-11-12T14:00:00.000Z", 520, 521, 516, 518, 10),
   ];
 }
 
