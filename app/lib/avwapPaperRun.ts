@@ -9,14 +9,19 @@ import {
   parseAvwapPaperBook,
   quotePlan,
   serializeAvwapPaperBook,
+  usesListedPutWalk,
+  AVWAP_LISTED_CHAIN_STRIKE_COUNT,
+  AVWAP_PRIMARY_DTE_MAX,
+  AVWAP_PRIMARY_DTE_MIN,
   AVWAP_SYMBOLS,
+  type AvwapMark,
   type AvwapMarket,
   type AvwapPaperSection,
   type AvwapQuoteRequest,
   type AvwapSnapshot,
 } from "@/app/lib/avwapPaper";
-import { newYorkDate } from "@/app/lib/flow";
-import { getPriceHistory, getQuoteEntries } from "@/app/lib/marketData";
+import { addCalendarDays, newYorkDate } from "@/app/lib/flow";
+import { getOptionChain, getPriceHistory, getQuoteEntries } from "@/app/lib/marketData";
 import type { PriceCandle } from "@/app/lib/schwabParse";
 import { normalizeOptionSymbol } from "@/app/lib/optionSymbol";
 import { readAvwapPaperBookText, readAvwapShadowText, resolveStoreKind, updateAvwapPaperBook } from "@/app/lib/schwabStore";
@@ -37,8 +42,9 @@ import { historyCandleSymbol } from "@/app/lib/tastytradeMarketParse";
 /**
  * Scheduled paper pass for the gap-day anchored VWAP put.
  * Price history and option quotes go through the market-data provider
- * (Tastytrade, then Schwab). It does not call a chain, an account,
- * or any order endpoint, and it does not write the A/B alert book.
+ * (Tastytrade, then Schwab). META and MU also read the put chain so the
+ * strike is one that is listed. It does not call an account or any order
+ * endpoint, and it does not write the A/B alert book.
  */
 
 export interface AvwapQuote {
@@ -51,6 +57,8 @@ export interface AvwapPaperDeps {
   /** Five-minute bars from the gap day through now. anchorDate is null when that symbol has no gap. */
   minutes: (symbol: string, now: Date, anchorDate: string | null) => Promise<CandleBar[]>;
   quotes: (symbols: readonly string[]) => Promise<Map<string, AvwapQuote>>;
+  /** Listed puts for META and MU. Omitted in tests that already pass quotes. */
+  chain?: (symbol: string, now: Date) => Promise<readonly AvwapMark[]>;
   readBook: () => Promise<string | null>;
   writeBook: (change: (current: string | null) => string) => Promise<boolean>;
   send: (message: string) => Promise<boolean>;
@@ -116,7 +124,19 @@ export async function runAvwapPaper(now: Date, deps: AvwapPaperDeps = defaultDep
       quoteMap = new Map();
     }
   }
-  const snapshots = markets.map((market) => attachQuotes(market, plan, quoteMap));
+  const listedNames = new Set<string>();
+  for (let i = 0; i < plan.length; i++) {
+    if (usesListedPutWalk(plan[i].symbol)) listedNames.add(plan[i].symbol);
+  }
+  const snapshots = await Promise.all(markets.map(async (market) => {
+    const snap = attachQuotes(market, plan, quoteMap);
+    if (!deps.chain || !listedNames.has(market.symbol)) return snap;
+    try {
+      return { ...snap, listedPuts: await deps.chain(market.symbol, now) };
+    } catch {
+      return { ...snap, listedPuts: [] };
+    }
+  }));
   let openedIds: string[] = [];
   let closedCount = 0;
   let drawdownFlag = false;
@@ -178,6 +198,7 @@ function defaultDeps(): AvwapPaperDeps {
     daily: loadDaily,
     minutes: loadMinutes,
     quotes: loadQuotes,
+    chain: loadListedPuts,
     readBook: readAvwapPaperBookText,
     writeBook: updateAvwapPaperBook,
     send: (message) => sendTelegramAlert(message, "avwap"),
@@ -204,6 +225,34 @@ async function loadMinutes(symbol: string, now: Date, anchorDate: string | null)
   const byTime = new Map<number, CandleBar>();
   if (chunks.length > 0) await readMinuteBars(symbol, chunks, byTime);
   return Array.from(byTime.values()).sort((a, b) => a.t - b.t);
+}
+
+async function loadListedPuts(symbol: string, now: Date): Promise<AvwapMark[]> {
+  const today = newYorkDate(now);
+  const chain = await getOptionChain({
+    symbol,
+    contractType: "PUT",
+    fromDate: addCalendarDays(today, AVWAP_PRIMARY_DTE_MIN),
+    toDate: addCalendarDays(today, AVWAP_PRIMARY_DTE_MAX),
+    strikeCount: AVWAP_LISTED_CHAIN_STRIKE_COUNT,
+  });
+  if (chain.delayed) return [];
+  const marks: AvwapMark[] = [];
+  for (let i = 0; i < chain.contracts.length; i++) {
+    const contract = chain.contracts[i];
+    if (contract.putCall !== "put") continue;
+    if (!Number.isFinite(contract.bid) || !Number.isFinite(contract.ask)) continue;
+    if (contract.bid < 0 || contract.ask <= 0 || contract.ask + 1e-9 < contract.bid) continue;
+    if (!(contract.strike > 0) || !/^\d{4}-\d{2}-\d{2}$/.test(contract.expiration)) continue;
+    marks.push({
+      expiration: contract.expiration,
+      strike: contract.strike,
+      bid: contract.bid,
+      ask: contract.ask,
+      delta: contract.delta != null && Number.isFinite(contract.delta) ? contract.delta : null,
+    });
+  }
+  return marks;
 }
 
 async function loadQuotes(symbols: readonly string[]): Promise<Map<string, AvwapQuote>> {

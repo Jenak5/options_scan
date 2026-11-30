@@ -29,7 +29,7 @@ import {
 
 /**
  * Paper trial for AMD, MSFT, and AMZN. Puts and calls.
- * This book is not the live seven-name AVWAP log.
+ * This book is not the live nine-name AVWAP log.
  */
 
 export const AVWAP_TRIAL_SYMBOLS = ["AMD", "MSFT", "AMZN"] as const;
@@ -351,7 +351,7 @@ export function trialSymbolsLeaveLiveBookAlone(): boolean {
   for (let i = 0; i < AVWAP_TRIAL_SYMBOLS.length; i++) {
     if (live.includes(AVWAP_TRIAL_SYMBOLS[i])) return false;
   }
-  return live.length === 7;
+  return live.length === 9;
 }
 
 function enterSymbol(

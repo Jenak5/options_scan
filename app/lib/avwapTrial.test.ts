@@ -56,7 +56,7 @@ describe("AVWAP trial signals", () => {
   });
 
   it("opens an AMD put on the same cross the live book uses, and leaves the live names alone", () => {
-    expect(AVWAP_SYMBOLS).toEqual(["SPY", "IWM", "QQQ", "NVDA", "AAPL", "TSLA", "PLTR"]);
+    expect(AVWAP_SYMBOLS).toEqual(["SPY", "IWM", "QQQ", "NVDA", "AAPL", "TSLA", "PLTR", "META", "MU"]);
     expect(trialSymbolsLeaveLiveBookAlone()).toBe(true);
     expect(AVWAP_TRIAL_SYMBOLS).toEqual(["AMD", "MSFT", "AMZN"]);
     const opened = advanceAvwapTrial(emptyAvwapTrialBook(), [market("AMD", putBars(), quote(90, "put", 2, 2.2))], NOW);
