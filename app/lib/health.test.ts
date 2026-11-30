@@ -81,6 +81,8 @@ describe("health report", () => {
           AAPL: { anchorDate: null, gap: null, reason: "not checked yet", entered: false },
           TSLA: { anchorDate: null, gap: null, reason: "not checked yet", entered: false },
           PLTR: { anchorDate: null, gap: null, reason: "not checked yet", entered: false },
+          META: { anchorDate: null, gap: null, reason: "not checked yet", entered: false },
+          MU: { anchorDate: null, gap: null, reason: "not checked yet", entered: false },
         },
       },
       callsPaper: emptyCallsPaperHealth(),

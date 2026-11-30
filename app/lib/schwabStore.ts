@@ -1510,7 +1510,7 @@ export async function updateTelegramMute(change: (current: string | null) => str
   }
 }
 
-/** AMD, MSFT, and AMZN paper trial. Not the live seven-name AVWAP book. */
+/** AMD, MSFT, and AMZN paper trial. Not the live nine-name AVWAP book. */
 export async function readAvwapTrialText(): Promise<string | null> {
   const kind = resolveStoreKind();
   if (kind === "unconfigured") return null;

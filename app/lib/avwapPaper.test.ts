@@ -288,6 +288,8 @@ describe("gap day and signal", () => {
     expect(section.health.symbols.AAPL.reason).toMatch(/no bars/);
     expect(section.health.symbols.TSLA.reason).toMatch(/no bars/);
     expect(section.health.symbols.PLTR.reason).toMatch(/no bars/);
+    expect(section.health.symbols.META.reason).toMatch(/no bars/);
+    expect(section.health.symbols.MU.reason).toMatch(/no bars/);
     expect(formatAvwapPaperLog({
       opened: 0,
       closed: 0,
@@ -534,15 +536,17 @@ const DRY_NOW = new Date("2026-11-12T14:40:00.000Z");
 
 describe("NVDA, AAPL, TSLA, and PLTR", () => {
   it("keeps the $875 cap and the 15-name scan budget", () => {
-    expect(AVWAP_SYMBOLS).toEqual(["SPY", "IWM", "QQQ", "NVDA", "AAPL", "TSLA", "PLTR"]);
+    expect(AVWAP_SYMBOLS).toEqual(["SPY", "IWM", "QQQ", "NVDA", "AAPL", "TSLA", "PLTR", "META", "MU"]);
     expect(isAvwapSymbol("NVDA")).toBe(true);
     expect(isAvwapSymbol("AAPL")).toBe(true);
     expect(isAvwapSymbol("TSLA")).toBe(true);
     expect(isAvwapSymbol("PLTR")).toBe(true);
+    expect(isAvwapSymbol("META")).toBe(true);
+    expect(isAvwapSymbol("MU")).toBe(true);
     expect(isAvwapSymbol("AMD")).toBe(false);
     expect(AVWAP_BUDGET_DOLLARS).toBe(875);
     expect(AVWAP_BUDGET_DOLLARS).toBe(DEFAULT_MAX_LOSS_DOLLARS);
-    expect(AVWAP_PAPER_NOTE).toContain("SPY, IWM, QQQ, NVDA, AAPL, TSLA, and PLTR");
+    expect(AVWAP_PAPER_NOTE).toContain("SPY, IWM, QQQ, NVDA, AAPL, TSLA, PLTR, META, and MU");
     expect(AVWAP_PAPER_NOTE).toContain("Paper only");
     expect(CORE_FLOW_WATCHLIST).toHaveLength(15);
     expect(CORE_FLOW_WATCHLIST).toEqual(expect.arrayContaining(["SPY", "QQQ", "IWM", "AAPL", "NVDA", "TSLA", "PLTR"]));
@@ -560,7 +564,7 @@ describe("NVDA, AAPL, TSLA, and PLTR", () => {
 
   it("detects a gap and an anchored cross on NVDA, AAPL, TSLA, and PLTR", () => {
     const now = DRY_NOW.getTime();
-    for (const symbol of ["NVDA", "AAPL", "TSLA", "PLTR"] as const) {
+    for (const symbol of ["NVDA", "AAPL", "TSLA", "PLTR", "META", "MU"] as const) {
       const gap = latestGapDay([
         { date: "2026-11-11", open: 100, close: 100 },
         { date: "2026-11-12", open: 103, close: 101 },
@@ -579,7 +583,7 @@ describe("NVDA, AAPL, TSLA, and PLTR", () => {
     ])).toBeNull();
   });
 
-  it("dry-runs all seven symbols and skips a put over $875 without a spread", () => {
+  it("dry-runs all nine symbols and skips a put over $875 without a spread", () => {
     const snapshots = AVWAP_SYMBOLS.map((symbol) => drySnapshot(symbol));
     const result = advanceAvwapPaper(emptyAvwapPaperBook(), snapshots, DRY_NOW);
     const lines = AVWAP_SYMBOLS.map((symbol) => `${symbol}: ${dryOutcome(result.book.checks[symbol])}`);
@@ -591,9 +595,11 @@ describe("NVDA, AAPL, TSLA, and PLTR", () => {
       "AAPL: skipped: no gap of more than 1% in the daily bars",
       "TSLA: skipped: one contract costs more than $875",
       "PLTR: entered",
+      "META: entered",
+      "MU: entered",
     ]);
     const opened = result.opened.map((trade) => trade.symbol).sort();
-    expect(opened).toEqual(["NVDA", "PLTR", "SPY"]);
+    expect(opened).toEqual(["META", "MU", "NVDA", "PLTR", "SPY"]);
     for (const trade of result.opened) {
       expect(trade.putCall).toBe("put");
       expect(trade.entryAsk * 100).toBeLessThanOrEqual(875);
@@ -612,12 +618,111 @@ describe("NVDA, AAPL, TSLA, and PLTR", () => {
   });
 });
 
+describe("META and MU", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    clearMemoryStoreForTests();
+  });
+
+  it("detects a dry-run gap and cross and opens the same put", () => {
+    const now = DRY_NOW.getTime();
+    for (const symbol of ["META", "MU"] as const) {
+      const gap = latestGapDay([
+        { date: "2026-11-11", open: 100, close: 100 },
+        { date: "2026-11-12", open: 103, close: 101 },
+      ]);
+      expect(gap?.date, symbol).toBe("2026-11-12");
+      expect(isGapSession(103, 100)).toBe(true);
+      const signal = latestAvwapCross(crossBars(103), "2026-11-12", now);
+      expect(signal, symbol).not.toBeNull();
+      expect(signal && signal.close < signal.vwap).toBe(true);
+      expect(signal && signal.priorClose >= signal.priorVwap).toBe(true);
+      const opened = advanceAvwapPaper(emptyAvwapPaperBook(), [drySnapshot(symbol)], DRY_NOW);
+      expect(opened.opened).toHaveLength(1);
+      const trade = opened.opened[0];
+      expect(trade.symbol).toBe(symbol);
+      expect(trade.putCall).toBe("put");
+      expect(trade.entryAsk * 100).toBeLessThanOrEqual(875);
+      expect(trade.entryAsk * 100 * trade.contracts).toBeLessThanOrEqual(875);
+      expect(trade.dte).toBeGreaterThanOrEqual(5);
+      expect(trade.dte).toBeLessThanOrEqual(10);
+      const again = advanceAvwapPaper(opened.book, [drySnapshot(symbol)], DRY_NOW);
+      expect(again.opened).toHaveLength(0);
+    }
+  });
+
+  it("uses the same Telegram open-alert payload as SPY and does not send it", async () => {
+    vi.stubEnv("TELEGRAM_WEBHOOK_SECRET", "");
+    vi.stubEnv("TELEGRAM_BOT_TOKEN", "");
+    vi.stubEnv("TELEGRAM_CHAT_ID", "");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("no network"));
+    const spyText = formatAvwapPaperAlert(advanceAvwapPaper(emptyAvwapPaperBook(), [sameEntry("SPY")], DRY_NOW).opened[0]);
+    const metaText = formatAvwapPaperAlert(advanceAvwapPaper(emptyAvwapPaperBook(), [sameEntry("META")], DRY_NOW).opened[0]);
+    const muText = formatAvwapPaperAlert(advanceAvwapPaper(emptyAvwapPaperBook(), [sameEntry("MU")], DRY_NOW).opened[0]);
+    expect(openAlertShape(metaText, "META")).toBe(openAlertShape(spyText, "SPY"));
+    expect(openAlertShape(muText, "MU")).toBe(openAlertShape(spyText, "SPY"));
+    expect(spyText).toContain("<b>PAPER ONLY</b>");
+    expect(spyText).toContain("<b>PUT</b>");
+    expect(spyText).toContain("at the ask");
+    expect(spyText).toContain("+50%");
+    expect(spyText).toContain("expiry-day final scan");
+    expect(spyText).toContain(`$${AVWAP_BUDGET_DOLLARS}`);
+
+    const dailySeen: string[] = [];
+    const minuteSeen: string[] = [];
+    const quoted: string[] = [];
+    const sent: string[] = [];
+    let text: string | null = null;
+    const result = await runAvwapPaper(DRY_NOW, {
+      daily: async (symbol) => {
+        dailySeen.push(symbol);
+        return symbol === "META" || symbol === "MU" || symbol === "SPY" ? signalDaily() : quietDaily();
+      },
+      minutes: async (symbol) => {
+        minuteSeen.push(symbol);
+        return symbol === "META" || symbol === "MU" || symbol === "SPY" ? crossBars(103) : [];
+      },
+      quotes: async (symbols) => {
+        quoted.push(...symbols);
+        const map = new Map<string, { bid: number; ask: number }>();
+        for (let i = 0; i < symbols.length; i++) map.set(normalizeOptionSymbol(symbols[i]), { bid: 2, ask: 2.2 });
+        return map;
+      },
+      readBook: async () => text,
+      writeBook: async (change) => {
+        text = change(text);
+        return true;
+      },
+      send: async (message) => {
+        sent.push(message);
+        return true;
+      },
+    });
+
+    expect(result.opened).toBe(3);
+    expect(new Set(dailySeen)).toEqual(new Set(AVWAP_SYMBOLS));
+    expect(dailySeen).toEqual(expect.arrayContaining(["META", "MU"]));
+    expect(new Set(minuteSeen)).toEqual(new Set(AVWAP_SYMBOLS));
+    expect(minuteSeen).toEqual(expect.arrayContaining(["META", "MU"]));
+    expect(quoted.some((symbol) => symbol.startsWith("META") && symbol.includes("P"))).toBe(true);
+    expect(quoted.some((symbol) => symbol.startsWith("MU") && symbol.includes("P"))).toBe(true);
+    expect(quoted.every((symbol) => symbol.includes("P"))).toBe(true);
+    const stored = parseAvwapPaperBook(text);
+    expect(sent).toEqual(stored.trades.map((trade) => formatAvwapPaperAlert(trade)));
+    const bySymbol = new Map(sent.map((message) => [messageSymbol(message), message]));
+    expect(openAlertShape(bySymbol.get("META") ?? "", "META")).toBe(openAlertShape(bySymbol.get("SPY") ?? "", "SPY"));
+    expect(openAlertShape(bySymbol.get("MU") ?? "", "MU")).toBe(openAlertShape(bySymbol.get("SPY") ?? "", "SPY"));
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe("AVWAP candle batch", () => {
   afterEach(() => {
     setAvwapHistoryReadersForTests(null);
   });
 
-  it("asks DXLink for all seven symbols in one session and does not call Schwab", async () => {
+  it("asks DXLink for all nine symbols in one session and does not call Schwab", async () => {
     const now = new Date("2026-11-12T15:00:00.000Z");
     const seen: string[][] = [];
     const timeouts: number[] = [];
@@ -703,6 +808,32 @@ describe("AVWAP candle batch", () => {
   });
 });
 
+function sameEntry(symbol: AvwapSymbol): AvwapSnapshot {
+  return { ...drySnapshot("SPY", "enter"), symbol };
+}
+
+function openAlertShape(text: string, symbol: string): string {
+  return text.split(symbol).join("SYMBOL");
+}
+
+function messageSymbol(message: string): AvwapSymbol | undefined {
+  return AVWAP_SYMBOLS.find((symbol) => message.includes(`${symbol} <b>PUT</b>`));
+}
+
+function signalDaily(): CandleBar[] {
+  return [
+    bar("2026-11-11T14:00:00.000Z", 100, 101, 99, 100, 10),
+    bar("2026-11-12T14:00:00.000Z", 103, 104, 100, 101, 10),
+  ];
+}
+
+function quietDaily(): CandleBar[] {
+  return [
+    bar("2026-11-11T14:00:00.000Z", 100, 101, 99, 100, 10),
+    bar("2026-11-12T14:00:00.000Z", 100.4, 101, 100, 100.5, 10),
+  ];
+}
+
 function drySnapshot(symbol: AvwapSymbol, force?: "enter"): AvwapSnapshot {
   const spec = DRY[symbol];
   const mode = force ?? spec.mode;
@@ -729,6 +860,8 @@ const DRY: Record<AvwapSymbol, { prev: number; open: number; nogapOpen: number; 
   AAPL: { prev: 220, open: 226, nogapOpen: 221.5, ask: 2.2, mode: "nogap" },
   TSLA: { prev: 250, open: 260, nogapOpen: 251, ask: 12.5, mode: "enter" },
   PLTR: { prev: 25, open: 26.2, nogapOpen: 25.1, ask: 1.8, mode: "enter" },
+  META: { prev: 500, open: 520, nogapOpen: 502, ask: 4.2, mode: "enter" },
+  MU: { prev: 90, open: 94, nogapOpen: 90.4, ask: 2.4, mode: "enter" },
 };
 
 function dryOutcome(check: { entered: boolean; reason: string } | undefined): string {
