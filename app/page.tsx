@@ -3,7 +3,9 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { FlowTab } from "@/app/components/FlowTab";
 import { Gamma0dtePanel } from "@/app/components/Gamma0dtePanel";
+import { PageLinks } from "@/app/components/PageLinks";
 import { PaperTradeButton } from "@/app/components/PaperTradeButton";
+import AvwapPage from "@/app/avwap/page";
 import { StoreStatusLine } from "@/app/components/StoreStatusLine";
 import { ScanPauseBanner } from "@/app/components/ScanPauseBanner";
 import { TelegramMuteLine } from "@/app/components/TelegramMuteLine";
@@ -737,12 +739,7 @@ function requestedTab(): string | null {
   return TABS.some((item) => item.id === id) ? id : null;
 }
 
-export default function OptionsEdgeScanner() {
-  const [tab, setTab] = useState("flow");
-  useEffect(() => {
-    const id = requestedTab();
-    if (id) setTab(id);
-  }, []);
+function LegacyScanner({ tab }: { tab: string }) {
   return (
     <div style={{ minHeight: "100vh", background: "#0b0f1a", color: "#e2e8f0", fontFamily: "system-ui, -apple-system, sans-serif", fontSize: 16 }}>
       <style>{`
@@ -759,71 +756,13 @@ export default function OptionsEdgeScanner() {
               <span style={{ color: "#06b6d4" }}>◆</span> OPTIONS EDGE SCANNER
             </h1>
             <p style={{ margin: "3px 0 0", color: "#475569", fontSize: 14 }}>
-              Estimated flow · Verdict · Alert Report · Grade · Trade Gate · Trade log
+              Opened by a direct link. The menu is AVWAP Paper, Gamma 0DTE, and the Trade log.
             </p>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span style={{ background: "rgba(16,185,129,0.12)", color: "#10b981", border: "1px solid rgba(16,185,129,0.25)", padding: "3px 10px", borderRadius: 4, fontSize: 12, fontWeight: 700 }}>READ ONLY</span>
-            <button
-              type="button"
-              onClick={async () => {
-                await fetch("/api/auth/logout", { method: "POST" });
-                window.location.href = "/login";
-              }}
-              style={{ background: "transparent", color: "#64748b", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 4, padding: "3px 10px", fontSize: 12, cursor: "pointer" }}
-            >Log out</button>
-          </div>
+          <span style={{ background: "rgba(16,185,129,0.12)", color: "#10b981", border: "1px solid rgba(16,185,129,0.25)", padding: "3px 10px", borderRadius: 4, fontSize: 12, fontWeight: 700 }}>READ ONLY</span>
         </div>
-        <div style={{ display: "flex", overflowX: "auto", padding: "0 24px" }}>
-          <a href="/trades" style={{
-            padding: "12px 18px", fontSize: 14, fontWeight: 600,
-            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
-          }}>▣ Trades</a>
-          <a href="/scorecard" style={{
-            padding: "12px 18px", fontSize: 14, fontWeight: 600,
-            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
-          }}>▣ Alert scorecard</a>
-          <a href="/eod" style={{
-            padding: "12px 18px", fontSize: 14, fontWeight: 600,
-            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
-          }}>▣ EOD Flow</a>
-          <a href="/avwap" style={{
-            padding: "12px 18px", fontSize: 14, fontWeight: 600,
-            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
-          }}>▣ AVWAP Paper</a>
-          <a href="/calls" style={{
-            padding: "12px 18px", fontSize: 14, fontWeight: 600,
-            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
-          }}>▣ Calls Paper</a>
-          <a href="/unusual" style={{
-            padding: "12px 18px", fontSize: 14, fontWeight: 600,
-            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
-          }}>▣ Unusual flow</a>
-          <a href="/gamma" style={{
-            padding: "12px 18px", fontSize: 14, fontWeight: 600,
-            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
-          }}>▣ Gamma 0DTE</a>
-          <a href="/grade" style={{
-            padding: "12px 18px", fontSize: 14, fontWeight: 600,
-            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
-          }}>▣ Grade</a>
-          <a href="/learn" style={{
-            padding: "12px 18px", fontSize: 14, fontWeight: 600,
-            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
-          }}>▣ Learning mode</a>
-          <a href="/gate" style={{
-            padding: "12px 18px", fontSize: 14, fontWeight: 600,
-            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
-          }}>▣ Gate</a>
-          {TABS.map((t) => (
-            <button key={t.id} onClick={() => setTab(t.id)} style={{
-              padding: "12px 18px", fontSize: 14, fontWeight: 600, cursor: "pointer",
-              background: "transparent", border: "none",
-              borderBottom: tab === t.id ? "2px solid #06b6d4" : "2px solid transparent",
-              color: tab === t.id ? "#06b6d4" : "#475569",
-              letterSpacing: "0.03em", whiteSpace: "nowrap", transition: "color 0.15s",
-            }}>{t.label}</button>
-          ))}
+        <div style={{ padding: "0 24px 12px" }}>
+          <PageLinks current="flow" />
         </div>
       </div>
 
@@ -842,4 +781,13 @@ export default function OptionsEdgeScanner() {
       </div>
     </div>
   );
+}
+
+export default function OptionsEdgeScanner() {
+  const [tab, setTab] = useState<string | null>(null);
+  useEffect(() => {
+    setTab(requestedTab());
+  }, []);
+  if (tab == null) return <AvwapPage />;
+  return <LegacyScanner tab={tab} />;
 }

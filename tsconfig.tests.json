@@ -4,6 +4,6 @@
     "noEmit": true,
     "incremental": false
   },
-  "include": ["app/**/*.test.ts", "vitest.config.ts"],
+  "include": ["app/**/*.test.ts", "vitest.config.ts", "app/test-shims.d.ts"],
   "exclude": ["node_modules"]
 }

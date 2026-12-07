@@ -20,6 +20,7 @@ import { providerFailureText } from "@/app/lib/providerCopy";
 import { BothSourcesFailedError, isSchwabBackupMiss } from "@/app/lib/marketData";
 import { chicagoDate, isChicagoMarketHours, isMarketDay, isNyseHoliday } from "@/app/lib/marketHours";
 import { noteBrowserScan, recordFlowPageSession } from "@/app/lib/pageScan";
+import { backgroundLimitedToAvwapGamma, scannerFocusSkippedBody } from "@/app/lib/scannerFocus";
 import { formatScanRunLine, normalizeSkippedTickers } from "@/app/lib/scanHealth";
 import { SchwabConfigError, SchwabNotConnectedError } from "@/app/lib/schwab";
 import { withBlobReadCache } from "@/app/lib/schwabStore";
@@ -39,6 +40,9 @@ export async function GET(request: NextRequest) {
 async function handleFlow(request: NextRequest) {
   const denied = await denyIfUnauthorized(request);
   if (denied) return denied;
+  if (await backgroundLimitedToAvwapGamma()) {
+    return NextResponse.json(scannerFocusSkippedBody());
+  }
 
   const params = request.nextUrl.searchParams;
   const ticker = (params.get("ticker") || "").trim().toUpperCase();

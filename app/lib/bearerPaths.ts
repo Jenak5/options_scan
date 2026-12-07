@@ -15,6 +15,7 @@ export const BEARER_PATHS: ReadonlySet<string> = new Set([
   "/api/health",
   "/api/brief",
   "/api/gamma-0dte",
+  "/api/scan/focus",
   "/api/telegram/test",
 ]);
 

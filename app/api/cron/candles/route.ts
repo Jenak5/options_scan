@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { hasValidBearer } from "@/app/lib/auth";
 import { runCandleJob } from "@/app/lib/candleJob";
 import { candleCronDecision } from "@/app/lib/candleTargets";
+import { backgroundLimitedToAvwapGamma, scannerFocusSkippedBody } from "@/app/lib/scannerFocus";
 import { withBlobReadCache } from "@/app/lib/schwabStore";
 
 export const dynamic = "force-dynamic";
@@ -23,6 +24,9 @@ export async function GET(request: NextRequest) {
 async function handleCandleCron(request: NextRequest) {
   if (!(await hasValidBearer(request))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (await backgroundLimitedToAvwapGamma()) {
+    return NextResponse.json(scannerFocusSkippedBody());
   }
   const now = new Date();
   const manual = request.nextUrl.searchParams.get("manual") === "true";

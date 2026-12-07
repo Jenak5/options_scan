@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 import { GET as backfillGet, POST as backfillPost } from "@/app/api/candles/backfill/route";
 import { POST as summaryPost } from "@/app/api/candles/summaries/route";
 import { GET as candleCron } from "@/app/api/cron/candles/route";
+import { setScannerFocus } from "@/app/lib/scannerFocus";
 import { middleware } from "@/middleware";
 
 const ENV = ["CRON_SECRET", "HEALTH_TOKEN", "BLOB_READ_WRITE_TOKEN", "TASTYTRADE_CLIENT_ID", "TASTYTRADE_CLIENT_SECRET", "TASTYTRADE_REFRESH_TOKEN"] as const;
@@ -25,6 +26,7 @@ describe("candle routes", () => {
 
   it("rejects a candle cron without the cron bearer and skips the off-season UTC slot", async () => {
     process.env.CRON_SECRET = "cron-token";
+    expect(await setScannerFocus("all")).toBe(true);
     const denied = await candleCron(new NextRequest("https://options-scan.vercel.app/api/cron/candles"));
     expect(denied.status).toBe(401);
 
@@ -39,6 +41,7 @@ describe("candle routes", () => {
 
   it("runs the daylight-time slot and the standard-time slot only when it is 3:30pm Chicago", async () => {
     process.env.CRON_SECRET = "cron-token";
+    expect(await setScannerFocus("all")).toBe(true);
     vi.useFakeTimers();
     const fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("should not be called"));
     vi.setSystemTime(new Date("2026-10-13T20:30:00Z"));

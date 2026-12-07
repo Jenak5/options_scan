@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { AvwapShadowPanel } from "@/app/components/AvwapShadowPanel";
 import { AvwapTrialPanel } from "@/app/components/AvwapTrialPanel";
 import { PageLinks } from "@/app/components/PageLinks";
+import { ScanPauseBanner } from "@/app/components/ScanPauseBanner";
 
 interface WhatIf {
   id: string;
@@ -161,9 +162,14 @@ export default function AvwapPage() {
         <p style={{ margin: "6px 0 0", color: "#94a3b8", fontSize: 15, lineHeight: 1.45 }}>
           Paper only. No order is placed. The 5-minute scan records these rows from Schwab quotes and price history.
         </p>
+        <p style={{ margin: "8px 0 0", color: "#94a3b8", fontSize: 15, lineHeight: 1.45 }}>
+          <a href="/gamma" style={{ color: "#06b6d4", fontWeight: 700 }}>Gamma 0DTE breaks</a>
+          {" "}is the other paper book. It records SPX and QQQ breaks of gamma levels. No order is placed and no Telegram message is sent.
+        </p>
         <PageLinks current="avwap" />
       </div>
       <div style={{ padding: "16px 16px 48px", maxWidth: 1100, margin: "0 auto" }}>
+        <ScanPauseBanner />
         {error && <Banner color="#fca5a5">{error}</Banner>}
         {page && !page.stored && (
           <Banner color="#fbbf24">The private store is not configured, so a paper row cannot be saved. It uses the same store as the trade log.</Banner>

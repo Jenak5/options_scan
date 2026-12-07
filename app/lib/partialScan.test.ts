@@ -7,6 +7,7 @@ import * as flowLib from "@/app/lib/flow";
 import { TICKER_GROUP_PAUSE_MS } from "@/app/lib/flow";
 import * as flowScan from "@/app/lib/flowScan";
 import { emptyScanHealth } from "@/app/lib/scanHealth";
+import { setScannerFocus } from "@/app/lib/scannerFocus";
 import { clearMemoryStoreForTests, readScanHealth, writeScanHealth } from "@/app/lib/schwabStore";
 
 const ENV_KEYS = ["CRON_SECRET", "HEALTH_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "XAI_API_KEY", "FLOW_WATCHLIST", "SCAN_PAUSE_NON_AVWAP"] as const;
@@ -29,7 +30,7 @@ function authed(path: string, token = "cron-token"): NextRequest {
   });
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   for (const key of ENV_KEYS) {
     saved[key] = process.env[key];
     delete process.env[key];
@@ -38,6 +39,7 @@ beforeEach(() => {
   process.env.HEALTH_TOKEN = "health-token";
   process.env.SCAN_PAUSE_NON_AVWAP = "0";
   clearMemoryStoreForTests();
+  await setScannerFocus("all");
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-10-06T15:00:00Z"));
   vi.spyOn(flowScan, "scanEstimatedFlow").mockResolvedValue(emptyScan());
