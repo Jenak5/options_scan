@@ -89,6 +89,9 @@ export const SCHWAB_BLOB_EOD_FLOW_PATH = "schwab/eod-flow.json";
 /** Private blob for daily QQQ and SPY gamma levels. Same store as the trade log. Not a token. */
 export const SCHWAB_BLOB_GEX_PATH = "schwab/gex.json";
 
+/** Private blob for the Gamma 0DTE paper book. Not the AVWAP book and not a token. */
+export const SCHWAB_BLOB_GAMMA_0DTE_PATH = "schwab/gamma-0dte-book.json";
+
 /** Private blob for AVWAP trade-open alerts waiting on an acknowledgement. Not a token. */
 export const SCHWAB_BLOB_AVWAP_REPEAT_PATH = "schwab/avwap-repeat.json";
 
