@@ -41,7 +41,7 @@ describe("tastytrade market parsers", () => {
   it("reads the nested chain", () => {
     const exps = parseNestedChain(nested);
     expect(exps.map((e) => e.expiration)).toEqual(["2026-10-14", "2026-12-18"]);
-    expect(exps[0].strikes[1]).toEqual({ strike: 775, call: "SPY   261014C00775000", put: "SPY   261014P00775000" });
+    expect(exps[0].strikes[1]).toEqual({ strike: 775, call: "SPY   261014C00775000", put: "SPY   261014P00775000", root: "SPY" });
   });
 
   it("applies the Schwab chain filters", () => {

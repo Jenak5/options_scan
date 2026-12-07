@@ -25,6 +25,7 @@ import {
   SCHWAB_BLOB_UNUSUAL_PATH,
   SCHWAB_BLOB_EOD_FLOW_PATH,
   SCHWAB_BLOB_GEX_PATH,
+  SCHWAB_BLOB_GAMMA_0DTE_PATH,
   SCHWAB_BLOB_AVWAP_REPEAT_PATH,
   SCHWAB_BLOB_AVWAP_TRIAL_PATH,
   SCHWAB_BLOB_SCAN_PAUSE_PATH,
@@ -103,6 +104,7 @@ const GEX_KEY = "oes:gex:levels";
 const AVWAP_REPEAT_KEY = "oes:avwap:repeat";
 const AVWAP_TRIAL_KEY = "oes:avwap:trial";
 const SCAN_PAUSE_KEY = "oes:scan:pause";
+const GAMMA_0DTE_BOOK_KEY = "oes:paper:gamma-0dte";
 const TELEGRAM_MUTE_KEY = "oes:telegram:mute";
 const BLOB_WRITE_ATTEMPTS = 4;
 const JSON_CONDITIONAL_ATTEMPTS = 3;
@@ -163,6 +165,7 @@ interface MemoryBag {
   telegramMute: string | null;
   avwapTrial: string | null;
   scanPause: string | null;
+  gamma0dteBook: string | null;
 }
 
 interface TokenEnvelope {
@@ -284,7 +287,7 @@ export function setSchwabBlobClientForTests(next: SchwabBlobClient | null): void
 function memoryBag(): MemoryBag {
   const g = globalThis as typeof globalThis & { __oesSchwabMemory?: MemoryBag };
   if (!g.__oesSchwabMemory) {
-    g.__oesSchwabMemory = { tokens: null, alerts: { ...EMPTY_ALERTS }, flowSnapshots: {}, alertBook: null, tradeLog: null, shadowBook: null, jgVwapBook: null, avwapPaperBook: null, avwapShadowBook: null, callsPaperBook: null, unusualBook: null, eodFlow: null, gexBook: null, avwapRepeat: null, telegramMute: null, avwapTrial: null, scanPause: null };
+    g.__oesSchwabMemory = { tokens: null, alerts: { ...EMPTY_ALERTS }, flowSnapshots: {}, alertBook: null, tradeLog: null, shadowBook: null, jgVwapBook: null, avwapPaperBook: null, avwapShadowBook: null, callsPaperBook: null, unusualBook: null, eodFlow: null, gexBook: null, avwapRepeat: null, telegramMute: null, avwapTrial: null, scanPause: null, gamma0dteBook: null };
   } else if (!g.__oesSchwabMemory.flowSnapshots) {
     g.__oesSchwabMemory.flowSnapshots = {};
   }
@@ -302,12 +305,13 @@ function memoryBag(): MemoryBag {
   if (g.__oesSchwabMemory.telegramMute === undefined) g.__oesSchwabMemory.telegramMute = null;
   if (g.__oesSchwabMemory.avwapTrial === undefined) g.__oesSchwabMemory.avwapTrial = null;
   if (g.__oesSchwabMemory.scanPause === undefined) g.__oesSchwabMemory.scanPause = null;
+  if (g.__oesSchwabMemory.gamma0dteBook === undefined) g.__oesSchwabMemory.gamma0dteBook = null;
   return g.__oesSchwabMemory;
 }
 
 export function clearMemoryStoreForTests(): void {
   const g = globalThis as typeof globalThis & { __oesSchwabMemory?: MemoryBag };
-  g.__oesSchwabMemory = { tokens: null, alerts: { ...EMPTY_ALERTS }, flowSnapshots: {}, alertBook: null, tradeLog: null, shadowBook: null, jgVwapBook: null, avwapPaperBook: null, avwapShadowBook: null, callsPaperBook: null, unusualBook: null, eodFlow: null, gexBook: null, avwapRepeat: null, telegramMute: null, avwapTrial: null, scanPause: null };
+  g.__oesSchwabMemory = { tokens: null, alerts: { ...EMPTY_ALERTS }, flowSnapshots: {}, alertBook: null, tradeLog: null, shadowBook: null, jgVwapBook: null, avwapPaperBook: null, avwapShadowBook: null, callsPaperBook: null, unusualBook: null, eodFlow: null, gexBook: null, avwapRepeat: null, telegramMute: null, avwapTrial: null, scanPause: null, gamma0dteBook: null };
   memoryStoreStatus = null;
   tokenCache = null;
   tokenBlobBlockedUntil = 0;
@@ -1080,6 +1084,81 @@ export async function updateAvwapShadowBook(change: (current: string | null) => 
     return true;
   } catch (err) {
     await recordStoreFailure("avwap-shadow", "write", err);
+    return false;
+  }
+}
+
+/**
+ * Gamma 0DTE paper book. Own document. A failed read is not overwritten.
+ * This is not an order, not a Telegram send, and not the AVWAP book.
+ */
+export async function readGammaBookText(): Promise<string | null> {
+  const kind = resolveStoreKind();
+  if (kind === "unconfigured") return null;
+  if (kind === "memory") return memoryBag().gamma0dteBook;
+  if (kind === "blob") {
+    const token = blobToken();
+    if (!token) return null;
+    const read = await readBlobJson(SCHWAB_BLOB_GAMMA_0DTE_PATH, token);
+    if (read.state === "error") {
+      await recordStoreFailure("gamma-0dte", "read", read.error);
+      return null;
+    }
+    if (read.state !== "ok") return null;
+    return read.text;
+  }
+  try {
+    const raw = await kvCommand(["GET", GAMMA_0DTE_BOOK_KEY]);
+    return typeof raw === "string" && raw.length > 0 ? raw : null;
+  } catch (err) {
+    await recordStoreFailure("gamma-0dte", "read", err);
+    return null;
+  }
+}
+
+export async function updateGammaBook(change: (current: string | null) => string): Promise<boolean> {
+  const kind = resolveStoreKind();
+  if (kind === "unconfigured") {
+    await recordStoreFailure("gamma-0dte", "write", new Error("Gamma 0DTE book storage is not configured"));
+    return false;
+  }
+  const guarded = (current: string | null): string | null => {
+    if (!hasJsonArray(current, "days")) return null;
+    const next = change(current);
+    if (!hasJsonArray(next, "days")) return null;
+    return next;
+  };
+  if (kind === "memory") {
+    const bag = memoryBag();
+    const next = guarded(bag.gamma0dteBook);
+    if (next == null) {
+      await recordStoreFailure("gamma-0dte", "write", new Error("Refusing to overwrite an unreadable Gamma 0DTE book"));
+      return false;
+    }
+    bag.gamma0dteBook = next;
+    await clearStoreFailure("gamma-0dte");
+    return true;
+  }
+  if (kind === "blob") return writeBlobJson(SCHWAB_BLOB_GAMMA_0DTE_PATH, "gamma-0dte", "Gamma 0DTE book", guarded);
+  let current: string | null;
+  try {
+    const raw = await kvCommand(["GET", GAMMA_0DTE_BOOK_KEY]);
+    current = typeof raw === "string" && raw.length > 0 ? raw : null;
+  } catch (err) {
+    await recordStoreFailure("gamma-0dte", "read", err);
+    return false;
+  }
+  const next = guarded(current);
+  if (next == null) {
+    await recordStoreFailure("gamma-0dte", "write", new Error("Refusing to overwrite an unreadable Gamma 0DTE book"));
+    return false;
+  }
+  try {
+    await kvCommand(["SET", GAMMA_0DTE_BOOK_KEY, next]);
+    await clearStoreFailure("gamma-0dte");
+    return true;
+  } catch (err) {
+    await recordStoreFailure("gamma-0dte", "write", err);
     return false;
   }
 }
@@ -2142,7 +2221,7 @@ async function readBlobJson(pathname: string, token: string, bypassCache = false
   }
 }
 
-type JsonStoreTarget = "alert-book" | "flow-snapshots" | "trade-log" | "shadow-book" | "jg-vwap" | "avwap-paper" | "avwap-shadow" | "calls-paper" | "unusual-flow" | "eod-flow" | "gex" | "avwap-repeat" | "telegram-mute" | "avwap-trial" | "scan-pause";
+type JsonStoreTarget = "alert-book" | "flow-snapshots" | "trade-log" | "shadow-book" | "jg-vwap" | "avwap-paper" | "avwap-shadow" | "calls-paper" | "unusual-flow" | "eod-flow" | "gex" | "avwap-repeat" | "telegram-mute" | "avwap-trial" | "scan-pause" | "gamma-0dte";
 
 interface StoreFailureRecord {
   target: JsonStoreTarget;
@@ -2531,6 +2610,7 @@ function storeLabel(target: JsonStoreTarget): string {
   if (target === "telegram-mute") return "Telegram mute";
   if (target === "avwap-trial") return "AVWAP trial";
   if (target === "scan-pause") return "Scan pause";
+  if (target === "gamma-0dte") return "Gamma 0DTE book";
   return "Flow snapshot store";
 }
 

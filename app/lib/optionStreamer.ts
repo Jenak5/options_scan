@@ -30,17 +30,23 @@ export function tastytradeStreamerSymbol(input: {
  * Candle subscription symbol.
  * `regularHours` adds dxFeed `tho=true`, which keeps the regular session only.
  */
+export type CandlePrice = "bid" | "ask" | "mark";
+
 export function candleSubscriptionSymbol(
   streamer: string,
   period: CandlePeriod = "1m",
   regularHours = false,
+  price?: CandlePrice,
 ): string {
   const base = streamerSymbolKey(streamer);
-  return regularHours ? `${base}{=${period},tho=true}` : `${base}{=${period}}`;
+  const parts = [`=${period}`];
+  if (price) parts.push(`price=${price}`);
+  if (regularHours) parts.push("tho=true");
+  return `${base}{${parts.join(",")}}`;
 }
 
-/** DXLink candle periods this app requests. Option paths use 1m; the feature backfill uses 5m and 1d on the underlying. */
-export type CandlePeriod = "1m" | "5m" | "1d";
+/** DXLink candle periods this app requests. Option paths use 1m; the gamma book uses 3m; the feature backfill uses 5m and 1d. */
+export type CandlePeriod = "1m" | "3m" | "5m" | "1d";
 
 /** Drop a "{=1m}" suffix so compact events match the streamer symbol. */
 export function streamerSymbolKey(symbol: string): string {

@@ -29,6 +29,18 @@ Tastytrade access tokens last 15 minutes. The scanner caches the access token in
 | Alerts | Telegram | Test a Telegram alert; scheduled scans run from cron |
 | Alert Report | Saved alerts | Checklist grade at send time, then midpoint checks |
 
+## Gamma 0DTE breaks (paper)
+
+Separate paper book for SPX (SPXW 0DTE) and QQQ. It does not place orders, does not send Telegram, and does not add to the AVWAP totals. The stored mode is `off`, `proof`, or `paper` in `schwab/gamma-0dte-book.json`. A new book starts `off`. Change it with `POST /api/gamma-0dte` and `{ "mode": "paper" }` using the same bearer as `/api/health`. Proof rows are left out of the totals.
+
+`GET /api/gamma-0dte?day=YYYY-MM-DD&include=sets,events,bars` returns that day's level sets, scored events, trades, and archived 3-minute bars. The scanner page and `/gamma` show the same book.
+
+The scan calls the book on the existing 5-minute cron, before the AVWAP-only pause, inside its own try/catch. Builds are 9:45 AM and 12:00 PM New York. The day settles on the 3:55 PM and 4:00 PM New York fires.
+
+Fees follow Tastytrade's schedule fetched 2026-12-07: an SPX spread is $4.88 per round trip before SEC, a QQQ spread is $2.48 before the $10-per-leg commission cap and SEC. FINRA TAF starts 2027-01-01. SPXW uses the published SPX Cboe fee. That mapping, the rounded ORF, and the SEC charge on index sales are marked TODO in `app/lib/gamma0dteFees.ts`.
+
+A dry check after deploy, with the book still `off`, is `GET /api/cron?manual=true` with `Authorization: Bearer $CRON_SECRET`. The log line is `Gamma 0DTE: off (PAPER ONLY, no Telegram)`. Then `GET /api/gamma-0dte?day=2026-12-08&include=sets,events` with the health bearer. Dec 8 is eligible and tagged `firstLiveDay`. Set mode to `paper` only after that read works.
+
 ## Schedule
 
 Vercel cron calls `GET /api/cron` every 5 minutes from **13:30 through 21:00 UTC**, Monday–Friday. That span covers the US cash session in both Central Daylight Time and Central Standard Time. This team is on the Pro plan, so that schedule is allowed. A finished run writes one info log line: outcome, tickers scanned, alerts saved, and shadows opened, marked, and closed.

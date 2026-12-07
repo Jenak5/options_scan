@@ -1,5 +1,5 @@
 import type { CandleBar } from "@/app/lib/candleTypes";
-import { candleSubscriptionSymbol, streamerSymbolKey, type CandlePeriod } from "@/app/lib/optionStreamer";
+import { candleSubscriptionSymbol, streamerSymbolKey, type CandlePeriod, type CandlePrice } from "@/app/lib/optionStreamer";
 
 /**
  * Server-only DXLink candle client.
@@ -36,6 +36,8 @@ export interface CandleSubscription {
   period?: CandlePeriod;
   /** Regular session only (`tho=true`). Off leaves the feed's default, which includes extended hours. */
   regularHours?: boolean;
+  /** DXLink candle price. Omit for the trade price. The gamma book uses bid and ask. */
+  price?: CandlePrice;
   /**
    * Optional. When every subscription in a batch has a bar at or before coverFrom and a bar at or
    * after coverUntil, the batch stops at once instead of waiting for the feed to go quiet.
@@ -408,7 +410,7 @@ export function feedMessages(subs: readonly CandleSubscription[]): object[] {
       channel: 1,
       add: subs.map((sub) => ({
         type: "Candle",
-        symbol: candleSubscriptionSymbol(sub.streamer, sub.period ?? "1m", sub.regularHours === true),
+        symbol: candleSubscriptionSymbol(sub.streamer, sub.period ?? "1m", sub.regularHours === true, sub.price),
         fromTime: Math.floor(sub.fromTime),
       })),
     },

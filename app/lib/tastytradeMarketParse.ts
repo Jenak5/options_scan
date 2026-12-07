@@ -11,6 +11,8 @@ export interface NestedStrike {
   strike: number;
   call: string | null;
   put: string | null;
+  /** OCC root from the call or put symbol. Kept so SPX and SPXW on one date stay apart. */
+  root?: string | null;
 }
 
 export interface NestedExpiration {
@@ -34,10 +36,13 @@ export function parseNestedChain(payload: unknown): NestedExpiration[] {
         const row = asRecord(rows[k]);
         const strike = num(row?.["strike-price"]);
         if (strike == null || !(strike > 0)) continue;
+        const call = typeof row?.call === "string" ? row.call as string : null;
+        const put = typeof row?.put === "string" ? row.put as string : null;
         strikes.push({
           strike,
-          call: typeof row?.call === "string" ? row.call as string : null,
-          put: typeof row?.put === "string" ? row.put as string : null,
+          call,
+          put,
+          root: parseOccSymbol(call ?? "")?.root ?? parseOccSymbol(put ?? "")?.root ?? null,
         });
       }
       out.push({ expiration: date, strikes });

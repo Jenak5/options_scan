@@ -37,6 +37,7 @@ import type { AlertVerdict } from "@/app/lib/verdict";
 import { formatVolArbSummary, type VolArbReading, type VolSignal } from "@/app/lib/volArb";
 import { scanVolArb } from "@/app/lib/volScan";
 import { runUnusualFlowPass } from "@/app/lib/unusualFlowStore";
+import { runGamma0dte } from "@/app/lib/gamma0dteRun";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -283,6 +284,21 @@ async function handleCron(request: NextRequest) {
       } catch (err) {
         const detail = err instanceof Error ? err.message.slice(0, 160) : "AVWAP trial update failed";
         const line = `AVWAP trial update failed: ${detail}`;
+        console.info(line);
+        log.push(line);
+      }
+    }
+    if (inSession || isManual || closeWindow) {
+      try {
+        const gamma = await runGamma0dte(now, {
+          budgetDeadline: now.getTime() + SCAN_TIME_BUDGET_MS,
+          manual: isManual,
+        });
+        console.info(gamma.log);
+        log.push(gamma.log);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message.slice(0, 160) : "Gamma 0DTE update failed";
+        const line = `Gamma 0DTE update failed: ${detail} (PAPER ONLY, no Telegram)`;
         console.info(line);
         log.push(line);
       }

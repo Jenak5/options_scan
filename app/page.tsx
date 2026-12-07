@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import { FlowTab } from "@/app/components/FlowTab";
+import { Gamma0dtePanel } from "@/app/components/Gamma0dtePanel";
 import { PaperTradeButton } from "@/app/components/PaperTradeButton";
 import { StoreStatusLine } from "@/app/components/StoreStatusLine";
 import { ScanPauseBanner } from "@/app/components/ScanPauseBanner";
@@ -798,6 +799,10 @@ export default function OptionsEdgeScanner() {
             padding: "12px 18px", fontSize: 14, fontWeight: 600,
             color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
           }}>▣ Unusual flow</a>
+          <a href="/gamma" style={{
+            padding: "12px 18px", fontSize: 14, fontWeight: 600,
+            color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
+          }}>▣ Gamma 0DTE</a>
           <a href="/grade" style={{
             padding: "12px 18px", fontSize: 14, fontWeight: 600,
             color: "#475569", letterSpacing: "0.03em", whiteSpace: "nowrap", textDecoration: "none",
@@ -825,7 +830,7 @@ export default function OptionsEdgeScanner() {
       {/* Content */}
       <div style={{ padding: 24 }}>
         <ScanPauseBanner />
-        {tab === "flow"     && <FlowTab     />}
+        {tab === "flow"     && <><Gamma0dtePanel /><FlowTab /></>}
         {tab === "research" && <ResearchTab />}
         {tab === "alerts"   && <AlertsTab   />}
         {tab === "report"   && <AlertReportTab />}
