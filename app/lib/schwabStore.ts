@@ -29,6 +29,7 @@ import {
   SCHWAB_BLOB_AVWAP_REPEAT_PATH,
   SCHWAB_BLOB_AVWAP_TRIAL_PATH,
   SCHWAB_BLOB_SCAN_PAUSE_PATH,
+  SCHWAB_BLOB_SCANNER_FOCUS_PATH,
   SCHWAB_BLOB_TELEGRAM_MUTE_PATH,
   SCHWAB_BLOB_SHADOW_BOOK_PATH,
   SCHWAB_BLOB_TRADE_LOG_PATH,
@@ -104,6 +105,7 @@ const GEX_KEY = "oes:gex:levels";
 const AVWAP_REPEAT_KEY = "oes:avwap:repeat";
 const AVWAP_TRIAL_KEY = "oes:avwap:trial";
 const SCAN_PAUSE_KEY = "oes:scan:pause";
+const SCANNER_FOCUS_KEY = "oes:scan:focus";
 const GAMMA_0DTE_BOOK_KEY = "oes:paper:gamma-0dte";
 const TELEGRAM_MUTE_KEY = "oes:telegram:mute";
 const BLOB_WRITE_ATTEMPTS = 4;
@@ -166,6 +168,7 @@ interface MemoryBag {
   avwapTrial: string | null;
   scanPause: string | null;
   gamma0dteBook: string | null;
+  scannerFocus: string | null;
 }
 
 interface TokenEnvelope {
@@ -287,7 +290,7 @@ export function setSchwabBlobClientForTests(next: SchwabBlobClient | null): void
 function memoryBag(): MemoryBag {
   const g = globalThis as typeof globalThis & { __oesSchwabMemory?: MemoryBag };
   if (!g.__oesSchwabMemory) {
-    g.__oesSchwabMemory = { tokens: null, alerts: { ...EMPTY_ALERTS }, flowSnapshots: {}, alertBook: null, tradeLog: null, shadowBook: null, jgVwapBook: null, avwapPaperBook: null, avwapShadowBook: null, callsPaperBook: null, unusualBook: null, eodFlow: null, gexBook: null, avwapRepeat: null, telegramMute: null, avwapTrial: null, scanPause: null, gamma0dteBook: null };
+    g.__oesSchwabMemory = { tokens: null, alerts: { ...EMPTY_ALERTS }, flowSnapshots: {}, alertBook: null, tradeLog: null, shadowBook: null, jgVwapBook: null, avwapPaperBook: null, avwapShadowBook: null, callsPaperBook: null, unusualBook: null, eodFlow: null, gexBook: null, avwapRepeat: null, telegramMute: null, avwapTrial: null, scanPause: null, gamma0dteBook: null, scannerFocus: null };
   } else if (!g.__oesSchwabMemory.flowSnapshots) {
     g.__oesSchwabMemory.flowSnapshots = {};
   }
@@ -306,12 +309,13 @@ function memoryBag(): MemoryBag {
   if (g.__oesSchwabMemory.avwapTrial === undefined) g.__oesSchwabMemory.avwapTrial = null;
   if (g.__oesSchwabMemory.scanPause === undefined) g.__oesSchwabMemory.scanPause = null;
   if (g.__oesSchwabMemory.gamma0dteBook === undefined) g.__oesSchwabMemory.gamma0dteBook = null;
+  if (g.__oesSchwabMemory.scannerFocus === undefined) g.__oesSchwabMemory.scannerFocus = null;
   return g.__oesSchwabMemory;
 }
 
 export function clearMemoryStoreForTests(): void {
   const g = globalThis as typeof globalThis & { __oesSchwabMemory?: MemoryBag };
-  g.__oesSchwabMemory = { tokens: null, alerts: { ...EMPTY_ALERTS }, flowSnapshots: {}, alertBook: null, tradeLog: null, shadowBook: null, jgVwapBook: null, avwapPaperBook: null, avwapShadowBook: null, callsPaperBook: null, unusualBook: null, eodFlow: null, gexBook: null, avwapRepeat: null, telegramMute: null, avwapTrial: null, scanPause: null, gamma0dteBook: null };
+  g.__oesSchwabMemory = { tokens: null, alerts: { ...EMPTY_ALERTS }, flowSnapshots: {}, alertBook: null, tradeLog: null, shadowBook: null, jgVwapBook: null, avwapPaperBook: null, avwapShadowBook: null, callsPaperBook: null, unusualBook: null, eodFlow: null, gexBook: null, avwapRepeat: null, telegramMute: null, avwapTrial: null, scanPause: null, gamma0dteBook: null, scannerFocus: null };
   memoryStoreStatus = null;
   tokenCache = null;
   tokenBlobBlockedUntil = 0;
@@ -1717,6 +1721,78 @@ export async function updateScanPause(change: (current: string | null) => string
   }
 }
 
+export async function readScannerFocusText(): Promise<string | null> {
+  const kind = resolveStoreKind();
+  if (kind === "unconfigured") return null;
+  if (kind === "memory") return memoryBag().scannerFocus;
+  if (kind === "blob") {
+    const token = blobToken();
+    if (!token) return null;
+    const read = await readBlobJson(SCHWAB_BLOB_SCANNER_FOCUS_PATH, token);
+    if (read.state !== "ok") return null;
+    return read.text;
+  }
+  try {
+    const raw = await kvCommand(["GET", SCANNER_FOCUS_KEY]);
+    return typeof raw === "string" && raw.length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function readScannerFocusState(): Promise<"ok" | "unreadable"> {
+  const kind = resolveStoreKind();
+  if (kind === "unconfigured") return "unreadable";
+  if (kind === "memory") return "ok";
+  if (kind === "blob") {
+    const token = blobToken();
+    if (!token) return "unreadable";
+    const read = await readBlobJson(SCHWAB_BLOB_SCANNER_FOCUS_PATH, token);
+    if (read.state === "error") return "unreadable";
+    return "ok";
+  }
+  try {
+    await kvCommand(["GET", SCANNER_FOCUS_KEY]);
+    return "ok";
+  } catch {
+    return "unreadable";
+  }
+}
+
+export async function updateScannerFocus(change: (current: string | null) => string | null): Promise<boolean> {
+  const kind = resolveStoreKind();
+  if (kind === "unconfigured") return false;
+  const guarded = (current: string | null): string | null => {
+    if (current != null && current.trim() !== "" && !isJsonObject(current)) return null;
+    const next = change(current);
+    if (next == null || !isJsonObject(next)) return null;
+    return next;
+  };
+  if (kind === "memory") {
+    const bag = memoryBag();
+    const next = guarded(bag.scannerFocus);
+    if (next == null) return false;
+    bag.scannerFocus = next;
+    return true;
+  }
+  if (kind === "blob") return writeBlobJson(SCHWAB_BLOB_SCANNER_FOCUS_PATH, "scanner-focus", "Scanner focus", guarded);
+  let current: string | null;
+  try {
+    const raw = await kvCommand(["GET", SCANNER_FOCUS_KEY]);
+    current = typeof raw === "string" && raw.length > 0 ? raw : null;
+  } catch {
+    return false;
+  }
+  const next = guarded(current);
+  if (next == null) return false;
+  try {
+    await kvCommand(["SET", SCANNER_FOCUS_KEY, next]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function updateBlobAlertBook(change: (current: string | null) => string | null): Promise<boolean> {
   return writeBlobJson(SCHWAB_BLOB_ALERT_BOOK_PATH, "alert-book", "Alert book", change);
 }
@@ -2221,7 +2297,7 @@ async function readBlobJson(pathname: string, token: string, bypassCache = false
   }
 }
 
-type JsonStoreTarget = "alert-book" | "flow-snapshots" | "trade-log" | "shadow-book" | "jg-vwap" | "avwap-paper" | "avwap-shadow" | "calls-paper" | "unusual-flow" | "eod-flow" | "gex" | "avwap-repeat" | "telegram-mute" | "avwap-trial" | "scan-pause" | "gamma-0dte";
+type JsonStoreTarget = "alert-book" | "flow-snapshots" | "trade-log" | "shadow-book" | "jg-vwap" | "avwap-paper" | "avwap-shadow" | "calls-paper" | "unusual-flow" | "eod-flow" | "gex" | "avwap-repeat" | "telegram-mute" | "avwap-trial" | "scan-pause" | "scanner-focus" | "gamma-0dte";
 
 interface StoreFailureRecord {
   target: JsonStoreTarget;
@@ -2610,6 +2686,7 @@ function storeLabel(target: JsonStoreTarget): string {
   if (target === "telegram-mute") return "Telegram mute";
   if (target === "avwap-trial") return "AVWAP trial";
   if (target === "scan-pause") return "Scan pause";
+  if (target === "scanner-focus") return "Scanner focus";
   if (target === "gamma-0dte") return "Gamma 0DTE book";
   return "Flow snapshot store";
 }

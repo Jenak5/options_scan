@@ -11,6 +11,7 @@ import * as eodJob from "@/app/lib/eodFlowJob";
 import * as flowScan from "@/app/lib/flowScan";
 import * as jgRun from "@/app/lib/jgVwapRun";
 import { effectiveScanPaused, emptyScanPauseBook, setScanPaused } from "@/app/lib/scanPause";
+import { setScannerFocus } from "@/app/lib/scannerFocus";
 import { clearMemoryStoreForTests } from "@/app/lib/schwabStore";
 import * as shadowStore from "@/app/lib/shadowStore";
 import * as unusualStore from "@/app/lib/unusualFlowStore";
@@ -110,6 +111,7 @@ describe("scan pause switch", () => {
   it("still runs the EOD flow cron while the scan pause is on", async () => {
     vi.stubEnv("CRON_SECRET", "cron-token");
     expect(await setScanPaused(true)).toBe(true);
+    expect(await setScannerFocus("all")).toBe(true);
     const job = vi.spyOn(eodJob, "runEodFlowJob").mockResolvedValue({
       ok: true,
       skipped: null,

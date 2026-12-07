@@ -17,6 +17,7 @@ import { preferredDataSource } from "@/app/lib/dataSourcePref";
 import { providerFailureText } from "@/app/lib/providerCopy";
 import { BothSourcesFailedError, isSchwabBackupMiss } from "@/app/lib/marketData";
 import { noteBrowserScan } from "@/app/lib/pageScan";
+import { backgroundLimitedToAvwapGamma, scannerFocusSkippedBody } from "@/app/lib/scannerFocus";
 import { normalizeSkippedTickers } from "@/app/lib/scanHealth";
 import { earningsDateMapForRows, windowEarningsDateForContract } from "@/app/lib/earningsWindow";
 import { markShadowsFromRows, openMissingShadows, openScanTickers } from "@/app/lib/shadowStore";
@@ -51,6 +52,9 @@ export async function GET(request: NextRequest) {
       }
 
       case "scan": {
+        if (await backgroundLimitedToAvwapGamma()) {
+          return NextResponse.json(scannerFocusSkippedBody());
+        }
         const now = new Date();
         if (!isMarketDay(now)) {
           return NextResponse.json({ skipped: "market holiday" });

@@ -19,6 +19,7 @@ import {
   resetDayTallyForTests,
   type DayTally,
 } from "@/app/lib/dayTally";
+import { setScannerFocus } from "@/app/lib/scannerFocus";
 import { NextRequest } from "next/server";
 
 const CST_NOTE = new Date("2026-11-11T21:05:00.000Z");
@@ -216,6 +217,7 @@ describe("daily note delivery", () => {
       const denied = await GET(new NextRequest("https://options-scan.vercel.app/api/cron/daily-note"));
       expect(denied.status).toBe(401);
       expect(send).not.toHaveBeenCalled();
+      expect(await setScannerFocus("all")).toBe(true);
       const allowed = await GET(new NextRequest("https://options-scan.vercel.app/api/cron/daily-note?manual=true", {
         headers: { authorization: "Bearer cron-token" },
       }));

@@ -7,6 +7,7 @@ import { clearFlowScanCacheForTests, scanEstimatedFlow } from "@/app/lib/flowSca
 import { clearLevelCacheForTests } from "@/app/lib/levelScan";
 import { getQuoteEntries, resetDataSourceStatsForTests } from "@/app/lib/marketData";
 import { getAccessToken, getSchwabStatus, SchwabNotConnectedError } from "@/app/lib/schwab";
+import { setScannerFocus } from "@/app/lib/scannerFocus";
 import { clearMemoryStoreForTests, readFlowSnapshots, readScanHealth, writeTokens } from "@/app/lib/schwabStore";
 import * as schwab from "@/app/lib/schwab";
 
@@ -75,7 +76,7 @@ describe("Schwab backup while tastytrade is preferred", () => {
   let warn: ReturnType<typeof vi.spyOn>;
   const telegramBodies: string[] = [];
 
-  beforeEach(() => {
+  beforeEach(async () => {
     for (const key of ENV_KEYS) {
       saved[key] = process.env[key];
       delete process.env[key];
@@ -91,6 +92,7 @@ describe("Schwab backup while tastytrade is preferred", () => {
     process.env.FLOW_WATCHLIST = "TLT,GLD,XLF";
     process.env.SCAN_PAUSE_NON_AVWAP = "0";
     clearMemoryStoreForTests();
+    await setScannerFocus("all");
     clearFlowScanCacheForTests();
     clearLevelCacheForTests();
     resetDataSourceStatsForTests();

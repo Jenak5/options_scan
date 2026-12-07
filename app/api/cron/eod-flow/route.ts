@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { hasValidBearer } from "@/app/lib/auth";
 import { runEodFlowJob } from "@/app/lib/eodFlowJob";
+import { backgroundLimitedToAvwapGamma, scannerFocusSkippedBody } from "@/app/lib/scannerFocus";
 import { withBlobReadCache } from "@/app/lib/schwabStore";
 
 export const dynamic = "force-dynamic";
@@ -23,6 +24,9 @@ export async function GET(request: NextRequest) {
 async function handleEodFlowCron(request: NextRequest) {
   if (!(await hasValidBearer(request))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (await backgroundLimitedToAvwapGamma()) {
+    return NextResponse.json(scannerFocusSkippedBody());
   }
   const manual = request.nextUrl.searchParams.get("manual") === "true";
   const result = await runEodFlowJob({ now: new Date(), manual });

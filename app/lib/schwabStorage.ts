@@ -101,6 +101,12 @@ export const SCHWAB_BLOB_AVWAP_TRIAL_PATH = "schwab/avwap-trial.json";
 /** Private blob for the reversible pause of non-AVWAP scan work. Not a token. */
 export const SCHWAB_BLOB_SCAN_PAUSE_PATH = "schwab/scan-pause.json";
 
+/**
+ * Private blob for the separate background focus flag.
+ * It does not change the scan-pause document. Not a token.
+ */
+export const SCHWAB_BLOB_SCANNER_FOCUS_PATH = "schwab/scanner-focus.json";
+
 /** Private blob for the non-AVWAP mute setting, the muted log, and warning times. Not a token. */
 export const SCHWAB_BLOB_TELEGRAM_MUTE_PATH = "schwab/telegram-mute.json";
 

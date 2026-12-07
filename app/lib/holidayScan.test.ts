@@ -5,6 +5,7 @@ import { GET as cronGet } from "@/app/api/cron/route";
 import { GET as flowGet } from "@/app/api/flow/route";
 import * as flowScan from "@/app/lib/flowScan";
 import * as schwab from "@/app/lib/schwab";
+import { setScannerFocus } from "@/app/lib/scannerFocus";
 import { clearMemoryStoreForTests, readScanHealth } from "@/app/lib/schwabStore";
 import * as schwabStore from "@/app/lib/schwabStore";
 import * as shadowStore from "@/app/lib/shadowStore";
@@ -44,7 +45,7 @@ function authed(path: string): NextRequest {
   });
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   for (const key of ENV_KEYS) {
     saved[key] = process.env[key];
     delete process.env[key];
@@ -52,6 +53,7 @@ beforeEach(() => {
   process.env.CRON_SECRET = "cron-token";
   process.env.SCAN_PAUSE_NON_AVWAP = "0";
   clearMemoryStoreForTests();
+  await setScannerFocus("all");
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.spyOn(flowScan, "scanEstimatedFlow").mockResolvedValue(emptyScan());
   vi.spyOn(schwab, "getOptionChain").mockRejectedValue(new Error("holiday test must not read a chain"));
@@ -132,6 +134,7 @@ describe("scheduled scans on the NYSE calendar", () => {
     expect((await readScanHealth()).lastBrowserScanAt).not.toBeNull();
 
     clearMemoryStoreForTests();
+    await setScannerFocus("all");
     vi.setSystemTime(new Date("2026-10-12T15:00:00Z"));
     const columbus = await flowGet(authed("/api/flow"));
     expect(columbus.status).toBe(200);
