@@ -4,7 +4,9 @@ import { ttGexFeed, ttOptionExpirations } from "@/app/lib/tastytradeMarket";
 import { parseOccSymbol, streamerFromOcc } from "@/app/lib/tastytradeMarketParse";
 import { readGammaBookText, updateGammaBook } from "@/app/lib/schwabStore";
 import { newYorkDate } from "@/app/lib/flow";
+import { sendTelegramAlert } from "@/app/lib/telegram";
 import {
+  GAMMA_ALERT_EVENT_CAP,
   GAMMA_SOURCE_CORE,
   GAMMA_STRIKE_BAND,
   applySimulation,
@@ -19,11 +21,14 @@ import {
   needsCatchup,
   nyClock,
   nyWallTimeMs,
+  overlayStoredSpreads,
   parseGammaBook,
   phaseAt,
+  planGammaAlerts,
   sessionEligibility,
   simulateDay,
   storeSet,
+  type GammaAlertSend,
   type GammaBook,
   type GammaContract,
   type GammaDay,
@@ -37,7 +42,7 @@ import {
 /**
  * I/O for the Gamma 0DTE paper book.
  * Tastytrade only. A failure here is logged and swallowed by the caller.
- * No Schwab call, no order, no Telegram.
+ * No Schwab call and no order. Paper entries and exits use sendTelegramAlert.
  */
 
 export const GAMMA_MIN_REMAINING_MS = 120_000;
@@ -52,6 +57,8 @@ export interface GammaRunDeps {
   loadChain?: (underlying: GammaUnderlying, sessionDate: string, spot: number) => Promise<GammaContract[] | null>;
   loadQuotes?: (legs: readonly QuoteLeg[], sessionDate: string) => Promise<Map<string, QuotePrint[]>>;
   nowMs?: () => number;
+  /** Plain send. Tests inject this. The default is sendTelegramAlert, same chat as AVWAP. */
+  send?: (message: string) => Promise<boolean>;
 }
 
 export interface QuoteLeg {
@@ -61,7 +68,7 @@ export interface QuoteLeg {
   putCall: "call" | "put";
 }
 
-const PAPER_LINE = "(PAPER ONLY, no Telegram)";
+const PAPER_LINE = "(PAPER ONLY)";
 
 export async function runGamma0dte(
   now: Date,
@@ -109,13 +116,81 @@ async function runBody(
   const settled = phase === "settle";
   book = await rebuild(replaceDay(book, day), day, settled, options.deps, deadline, nowMs);
   const saved = await saveBook(book, now);
+  let telegramNote = "";
+  if (saved.saved && saved.sends.length > 0) {
+    try {
+      const results = await deliverGammaAlerts(saved.sends, options.deps?.send ?? sendGammaTelegram);
+      const ok = results.filter((row) => row.ok).length;
+      telegramNote = ` telegram ${ok}/${results.length}`;
+      await recordGammaAlertResults(results, now);
+    } catch {
+      telegramNote = " telegram failed";
+    }
+  }
   const fresh = book.days.find((row) => row.date === today);
   const trades = fresh?.trades.length ?? 0;
   const sets = fresh?.sets.filter((set) => set.valid).length ?? 0;
   return {
-    log: `Gamma 0DTE: ${book.mode} ${phase} sets ${sets} trades ${trades} ${PAPER_LINE}`,
-    saved,
+    log: `Gamma 0DTE: ${book.mode} ${phase} sets ${sets} trades ${trades} ${PAPER_LINE}${telegramNote}`,
+    saved: saved.saved,
   };
+}
+
+/** Same token and chat as AVWAP paper alerts. Category avwap is not muted with the other alerts. No button. */
+function sendGammaTelegram(message: string): Promise<boolean> {
+  return sendTelegramAlert(message, "avwap");
+}
+
+export async function deliverGammaAlerts(
+  sends: readonly GammaAlertSend[],
+  send: (message: string) => Promise<boolean>,
+): Promise<Array<{ tradeId: string; kind: "entry" | "exit"; ok: boolean }>> {
+  const results: Array<{ tradeId: string; kind: "entry" | "exit"; ok: boolean }> = [];
+  for (let i = 0; i < sends.length; i++) {
+    const item = sends[i];
+    let ok = false;
+    try {
+      ok = await send(item.text);
+    } catch {
+      ok = false;
+    }
+    console.info(`Gamma 0DTE telegram ${item.kind} ${ok ? "sent" : "failed"} ${item.tradeId}`);
+    results.push({ tradeId: item.tradeId, kind: item.kind, ok });
+  }
+  return results;
+}
+
+async function recordGammaAlertResults(
+  results: readonly { tradeId: string; kind: "entry" | "exit"; ok: boolean }[],
+  now: Date,
+): Promise<void> {
+  if (results.length === 0) return;
+  try {
+    await updateGammaBook((current) => {
+      const book = parseGammaBook(current);
+      if (!book) return current && current.trim() !== "" ? current : JSON.stringify(emptyGammaBook());
+      const events = book.alertEvents.slice();
+      for (let i = 0; i < results.length; i++) {
+        const result = results[i];
+        events.push({
+          at: now.toISOString(),
+          tradeId: result.tradeId,
+          kind: result.kind,
+          ok: result.ok,
+          result: result.ok ? "sent" : "failed",
+        });
+        const mark = book.alertMarks[result.tradeId];
+        if (!mark) continue;
+        const state = result.ok ? "sent" : "failed";
+        if (result.kind === "entry") mark.entry = state;
+        else mark.exit = state;
+      }
+      book.alertEvents = events.slice(-GAMMA_ALERT_EVENT_CAP);
+      return JSON.stringify(book);
+    });
+  } catch {
+    // The fill is already saved. A log write must not fail the book or the scan.
+  }
 }
 
 function latestBefore(book: GammaBook, today: string): GammaDay | null {
@@ -196,6 +271,7 @@ async function rebuild(
     quotes,
     nowMs: Number.POSITIVE_INFINITY,
     mode: book.mode,
+    preservedSpreads: day.trades.filter((trade) => trade.structure === "spread"),
   });
   const next = applySimulation(day, sim, bars, settled);
   return replaceDay(book, next);
@@ -204,6 +280,12 @@ async function rebuild(
 function quoteLegs(day: GammaDay): QuoteLeg[] {
   const legs: QuoteLeg[] = [];
   const seen = new Set<string>();
+  const add = (underlying: GammaUnderlying, strike: number, putCall: "call" | "put") => {
+    const key = legKey(underlying, day.date, strike, putCall);
+    if (seen.has(key)) return;
+    seen.add(key);
+    legs.push({ underlying, expiration: day.date, strike, putCall });
+  };
   for (let i = 0; i < day.sets.length; i++) {
     const set = day.sets[i];
     if (!set.valid) continue;
@@ -211,21 +293,23 @@ function quoteLegs(day: GammaDay): QuoteLeg[] {
       const level = set.levels[j];
       if (!level.tradable || level.nextShelf == null) continue;
       const side = level.kind === "put-wall" ? "put" : "call";
-      for (const strike of [level.strike, level.nextShelf]) {
-        const key = legKey(set.underlying, day.date, strike, side);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        legs.push({ underlying: set.underlying, expiration: day.date, strike, putCall: side });
-      }
+      add(set.underlying, level.strike, side);
     }
+  }
+  for (let i = 0; i < day.trades.length; i++) {
+    const trade = day.trades[i];
+    if (trade.structure !== "spread" || trade.exitReason) continue;
+    add(trade.underlying, trade.longStrike, trade.kind);
+    add(trade.underlying, trade.shortStrike, trade.kind);
   }
   return legs;
 }
 
-async function saveBook(book: GammaBook, now: Date): Promise<boolean> {
-  return updateGammaBook((current) => {
+async function saveBook(book: GammaBook, now: Date): Promise<{ saved: boolean; sends: GammaAlertSend[] }> {
+  const sends: GammaAlertSend[] = [];
+  const saved = await updateGammaBook((current) => {
     const stored = current == null || current.trim() === "" ? null : parseGammaBook(current);
-    const next = capBook({ ...book, mode: stored?.mode ?? book.mode, updatedAt: now.toISOString() });
+    let next = capBook({ ...book, mode: stored?.mode ?? book.mode, updatedAt: now.toISOString() });
     if (stored) {
       for (let i = 0; i < next.days.length; i++) {
         const prior = stored.days.find((day) => day.date === next.days[i].date);
@@ -233,9 +317,14 @@ async function saveBook(book: GammaBook, now: Date): Promise<boolean> {
           next.days[i].externalLevels = prior.externalLevels;
         }
       }
+      next = overlayStoredSpreads(stored, next);
     }
-    return JSON.stringify(next);
+    const planned = planGammaAlerts(stored ?? emptyGammaBook(), next, now.toISOString());
+    sends.splice(0, sends.length, ...planned.sends);
+    return JSON.stringify(planned.book);
   });
+  if (!saved) sends.splice(0, sends.length);
+  return { saved, sends };
 }
 
 export async function setGammaMode(mode: GammaMode, now: Date = new Date()): Promise<boolean> {

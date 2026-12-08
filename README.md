@@ -31,15 +31,15 @@ Tastytrade access tokens last 15 minutes. The scanner caches the access token in
 
 ## Gamma 0DTE breaks (paper)
 
-Separate paper book for SPX (SPXW 0DTE) and QQQ. It does not place orders, does not send Telegram, and does not add to the AVWAP totals. The stored mode is `off`, `proof`, or `paper` in `schwab/gamma-0dte-book.json`. A new book starts `off`. Change it with `POST /api/gamma-0dte` and `{ "mode": "paper" }` using the same bearer as `/api/health`. Proof rows are left out of the totals.
+Separate paper book for SPX (SPXW 0DTE) and QQQ. It does not place orders and does not add to the AVWAP totals. A new entry buys one same-day call or put at the broken wall. In `paper` mode that entry and its exit each send one plain Telegram message through the scanner's existing bot. `off` and `proof` do not send. Recorded debit spreads stay as stored. The stored mode is `off`, `proof`, or `paper` in `schwab/gamma-0dte-book.json`. A new book starts `off`. Change it with `POST /api/gamma-0dte` and `{ "mode": "paper" }` using the same bearer as `/api/health`. Proof rows are left out of the totals.
 
 `GET /api/gamma-0dte?day=YYYY-MM-DD&include=sets,events,bars` returns that day's level sets, scored events, trades, and archived 3-minute bars. The scanner page and `/gamma` show the same book.
 
 The scan calls the book on the existing 5-minute cron, before the AVWAP-only pause, inside its own try/catch. Builds are 9:45 AM and 12:00 PM New York. The day settles on the 3:55 PM and 4:00 PM New York fires.
 
-Fees follow Tastytrade's schedule fetched 2026-12-07: an SPX spread is $4.88 per round trip before SEC, a QQQ spread is $2.48 before the $10-per-leg commission cap and SEC. FINRA TAF starts 2027-01-01. SPXW uses the published SPX Cboe fee. That mapping, the rounded ORF, and the SEC charge on index sales are marked TODO in `app/lib/gamma0dteFees.ts`.
+Fees follow Tastytrade's schedule fetched 2026-12-07. One SPX contract is $2.44 round trip before SEC: $1.00 commission, $0.20 clearing, $0.04 ORF, $1.20 Cboe. One QQQ contract is $1.24 before SEC and the $10 commission cap: $1.00 commission, $0.20 clearing, $0.04 ORF. SEC is charged on the sale. FINRA TAF starts 2027-01-01. SPXW uses the published SPX Cboe fee. That mapping, the rounded ORF, and the SEC charge on index sales are marked TODO in `app/lib/gamma0dteFees.ts`.
 
-A dry check after deploy, with the book still `off`, is `GET /api/cron?manual=true` with `Authorization: Bearer $CRON_SECRET`. The log line is `Gamma 0DTE: off (PAPER ONLY, no Telegram)`. Then `GET /api/gamma-0dte?day=2026-12-08&include=sets,events` with the health bearer. Dec 8 is eligible and tagged `firstLiveDay`. Set mode to `paper` only after that read works.
+A dry check after deploy, with the book still `off`, is `GET /api/cron?manual=true` with `Authorization: Bearer $CRON_SECRET`. The log line is `Gamma 0DTE: off (PAPER ONLY)`. Then `GET /api/gamma-0dte?day=2026-12-08&include=sets,events` with the health bearer. Dec 8 is eligible and tagged `firstLiveDay`. Set mode to `paper` only after that read works.
 
 ## Schedule
 

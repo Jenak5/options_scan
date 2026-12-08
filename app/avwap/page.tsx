@@ -164,7 +164,7 @@ export default function AvwapPage() {
         </p>
         <p style={{ margin: "8px 0 0", color: "#94a3b8", fontSize: 15, lineHeight: 1.45 }}>
           <a href="/gamma" style={{ color: "#06b6d4", fontWeight: 700 }}>Gamma 0DTE breaks</a>
-          {" "}is the other paper book. It records SPX and QQQ breaks of gamma levels. No order is placed and no Telegram message is sent.
+          {" "}is the other paper book. It records SPX and QQQ breaks of gamma levels. No order is placed. A new paper entry is one same-day call or put, and that entry and its exit send a Telegram message.
         </p>
         <PageLinks current="avwap" />
       </div>

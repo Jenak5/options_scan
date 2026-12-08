@@ -6,6 +6,9 @@ import {
   TODO_ORF_RATE_ROUNDED,
   TODO_SEC_ON_INDEX_SALES,
   TODO_SPXW_CBOE_FEE_UNVERIFIED,
+  singleLegFeeComponents,
+  singleLegFees,
+  singleLegFixedFees,
   spreadFees,
   spreadFixedFees,
 } from "@/app/lib/gamma0dteFees";
@@ -27,6 +30,7 @@ import {
   scoreLevel,
   sessionEligibility,
   sessionTags,
+  contractsUnderCap,
   simulateDay,
   yearsToFourPm,
   zeroDteFlip,
@@ -81,6 +85,36 @@ describe("gamma 0DTE fees", () => {
     expect(later?.sec).toBeCloseTo(GAMMA_FEES.secPerDollar * 100 * 2 * 3, 10);
     expect(GAMMA_FEES.scheduleFetched).toBe("2026-12-07");
     expect(GAMMA_FEES.tafStartsOn).toBe("2027-01-01");
+  });
+
+  it("prices one long contract, with the published SPX and QQQ pieces", () => {
+    expect(singleLegFixedFees("index", 1)).toBeCloseTo((spreadFixedFees("index", 1) ?? 0) / 2, 8);
+    expect(singleLegFixedFees("equity", 1)).toBeCloseTo((spreadFixedFees("equity", 1) ?? 0) / 2, 8);
+    expect(singleLegFixedFees("index", 1)).toBeCloseTo(2.44, 8);
+    expect(singleLegFixedFees("equity", 1)).toBeCloseTo(1.24, 8);
+    const spx = singleLegFeeComponents("index");
+    const qqq = singleLegFeeComponents("equity");
+    if (!spx || !qqq) throw new Error("fee components missing");
+    expect(spx).toMatchObject({ commission: 1, cboe: 1.2, commissionCap: null });
+    expect(spx.commission + spx.clearing + spx.orf + spx.cboe).toBeCloseTo(spx.roundTrip, 8);
+    expect(spx?.roundTrip).toBeCloseTo(2.44, 8);
+    expect(spx?.clearing).toBeCloseTo(0.2, 8);
+    expect(spx?.orf).toBeCloseTo(0.04, 8);
+    expect(qqq.commission + qqq.clearing + qqq.orf).toBeCloseTo(qqq.roundTrip, 8);
+    expect(qqq?.roundTrip).toBeCloseTo(1.24, 8);
+    expect(qqq?.cboe).toBe(0);
+    expect(qqq?.commissionCap).toBe(10);
+    expect(GAMMA_FEES.SPX.commissionOpen + GAMMA_FEES.SPX.clearingPerSide + GAMMA_FEES.SPX.orfPerSide + GAMMA_FEES.SPX.cboePerSide).toBeCloseTo(GAMMA_FEES.SPX.openPerContract, 8);
+    expect(GAMMA_FEES.SPX.clearingPerSide + GAMMA_FEES.SPX.orfPerSide + GAMMA_FEES.SPX.cboePerSide).toBeCloseTo(GAMMA_FEES.SPX.closePerContract, 8);
+    const open = singleLegFees({ product: "index", contracts: 1, sessionDate: "2026-12-08", closeSalePremium: 2 });
+    expect(open?.fixed).toBeCloseTo(2.44, 8);
+    expect(open?.taf).toBe(0);
+    expect(open?.sec).toBeCloseTo(GAMMA_FEES.secPerDollar * 100 * 2, 10);
+    const twoSales = spreadFees({ product: "index", contracts: 1, sessionDate: "2026-12-08", openSalePremium: 2, closeSalePremium: 2 });
+    expect(open?.sec).toBeCloseTo((twoSales?.sec ?? 0) / 2, 10);
+    const later = singleLegFees({ product: "equity", contracts: 2, sessionDate: "2027-01-08", closeSalePremium: 1.2 });
+    expect(later?.taf).toBeCloseTo(GAMMA_FEES.tafPerContractSold * 2, 10);
+    expect(later?.fixed).toBeCloseTo(1.24 * 2, 8);
   });
 });
 
@@ -240,7 +274,11 @@ describe("gamma 0DTE breaks and trades", () => {
       sessionDate: DAY, sets: [set], bars: { SPX: stopBars, QQQ: [] }, quotes, nowMs: stopBars[2].closeMs + 1, mode: "paper",
     });
     expect(stopped.trades[0]?.exitReason).toBe("stop");
-    expect(stopped.trades[0]?.entryDebit).toBeCloseTo(1.4 - 0.4, 8);
+    expect(stopped.trades[0]?.structure).toBe("single");
+    expect(stopped.trades[0]?.kind).toBe("put");
+    expect(stopped.trades[0]?.longStrike).toBe(100);
+    expect(stopped.trades[0]?.entryDebit).toBeCloseTo(1.4, 8);
+    expect(stopped.trades[0]?.shortBid).toBe(0);
     const targetBars = [bar(DAY, 10, 0, 101), bar(DAY, 10, 3, 99), bar(DAY, 10, 6, 89, 88, 90)];
     const targeted = simulateDay({
       sessionDate: DAY, sets: [set], bars: { SPX: targetBars, QQQ: [] },
@@ -251,12 +289,12 @@ describe("gamma 0DTE breaks and trades", () => {
       nowMs: targetBars[2].closeMs + 1, mode: "paper",
     });
     expect(targeted.trades[0]?.exitReason).toBe("target");
-    expect(targeted.trades[0]?.exitCredit).toBeCloseTo(2 - 0.15, 8);
+    expect(targeted.trades[0]?.exitCredit).toBeCloseTo(2, 8);
     const crushed = simulateDay({
       sessionDate: DAY, sets: [set], bars: { SPX: targetBars, QQQ: [] },
       quotes: quoteBook(100, 90, [
         [targetBars[1].closeMs, 1.2, 1.4, 0.4, 0.5],
-        [targetBars[2].closeMs, 0.1, 0.2, 0.4, 0.5],
+        [targetBars[2].closeMs, 0, 0.2, 0.4, 0.5],
       ]),
       nowMs: targetBars[2].closeMs + 1, mode: "paper",
     });
@@ -272,7 +310,7 @@ describe("gamma 0DTE breaks and trades", () => {
       quotes: quoteBook(100, 80, [[bars[1].closeMs, 2, 2.2, 0.5, 0.6]]),
       nowMs: bars[3].closeMs + 1, mode: "paper",
     });
-    expect(carried.trades[0]?.entryDebit).toBeCloseTo(2.2 - 0.5, 8);
+    expect(carried.trades[0]?.entryDebit).toBeCloseTo(2.2, 8);
     const stale = simulateDay({
       sessionDate: DAY, sets: [set], bars: { SPX: bars, QQQ: [] },
       quotes: quoteBook(100, 80, [[bars[0].closeMs, 2, 2.2, 0.5, 0.6]]),
@@ -289,6 +327,33 @@ describe("gamma 0DTE breaks and trades", () => {
     expect(capped.trades).toHaveLength(0);
     expect(capped.skips.map((skip) => skip.reason)).toContain("over cap");
     expect(capped.events.some((event) => event.confirmedBreak && event.skipReason === "over cap")).toBe(true);
+    expect(Math.floor((875 + 1e-6) / (4.36 * 100))).toBe(2);
+    expect(contractsUnderCap(4.36, "index", DAY)).toBe(1);
+    expect(contractsUnderCap(8.74, "equity", DAY)).toBe(0);
+  });
+
+  it("buys a call at an upside wall and a put at a downside wall", () => {
+    const call = level("call-wall", "above", 651, 655);
+    const callSet: LevelSet = { ...emptySet(), underlying: "QQQ", levels: [call], valid: true, dataCloseMs: call.dataCloseMs };
+    const bars = [bar(DAY, 10, 0, 650), bar(DAY, 10, 3, 652)];
+    const opened = simulateDay({
+      sessionDate: DAY, sets: [callSet], bars: { SPX: [], QQQ: bars },
+      quotes: quoteBook(651, 655, [[bars[1].closeMs, 1.7, 1.84, 0.4, 0.5]], "QQQ", DAY, "call"),
+      nowMs: bars[1].closeMs + 1, mode: "paper",
+    });
+    expect(opened.trades).toHaveLength(1);
+    expect(opened.trades[0]).toMatchObject({
+      structure: "single", kind: "call", underlying: "QQQ", longStrike: 651, expiration: DAY, entryDebit: 1.84, contracts: 4,
+    });
+    const put = level("put-wall", "below", 100, 90);
+    const putSet: LevelSet = { ...emptySet(), levels: [put], valid: true, dataCloseMs: put.dataCloseMs };
+    const down = [bar(DAY, 10, 0, 101), bar(DAY, 10, 3, 99)];
+    const bought = simulateDay({
+      sessionDate: DAY, sets: [putSet], bars: { SPX: down, QQQ: [] },
+      quotes: quoteBook(100, 90, [[down[1].closeMs, 1.2, 1.4, 0.4, 0.5]]),
+      nowMs: down[1].closeMs + 1, mode: "paper",
+    });
+    expect(bought.trades[0]).toMatchObject({ structure: "single", kind: "put", longStrike: 100, entryDebit: 1.4 });
   });
 });
 
@@ -355,14 +420,15 @@ describe("Dec 7 SPX replay", () => {
     });
     expect(JSON.stringify(again)).toBe(JSON.stringify(sim));
     expect(sim.trades).toHaveLength(1);
-    expect(sim.trades[0].entryDebit).toBeCloseTo(4.2 - 1, 8);
+    expect(sim.trades[0].structure).toBe("single");
+    expect(sim.trades[0].kind).toBe("put");
+    expect(sim.trades[0].longStrike).toBe(7245);
+    expect(sim.trades[0].entryDebit).toBeCloseTo(4.2, 8);
     expect(sim.trades[0].contracts).toBe(2);
     expect(sim.trades[0].exitReason).toBe("final");
-    expect(sim.trades[0].exitCredit).toBeCloseTo(1.5, 8);
-    const fees = spreadFees({
-      product: "index", contracts: 2, sessionDate: date, openSalePremium: 1, closeSalePremium: 2,
-    });
-    expect(sim.trades[0].pnl).toBeCloseTo(((1.5 - 3.2) * 100 * 2) - (fees?.exact ?? 0), 2);
+    expect(sim.trades[0].exitCredit).toBeCloseTo(2, 8);
+    const fees = singleLegFees({ product: "index", contracts: 2, sessionDate: date, closeSalePremium: 2 });
+    expect(sim.trades[0].pnl).toBeCloseTo(((2 - 4.2) * 100 * 2) - (fees?.exact ?? 0), 2);
     expect(sim.skips.some((skip) => skip.reason === "before 9:45")).toBe(true);
     const day = emptyGammaDay(date);
     const rebuilt = rebuildDay(day, {
@@ -388,8 +454,8 @@ describe("gamma 0DTE isolation", () => {
     expect(cron.slice(gammaAt, pauseAt)).toContain("catch");
     for (const file of [
       "app/lib/gamma0dte.ts",
-      "app/lib/gamma0dteRun.ts",
       "app/lib/gamma0dteFees.ts",
+      "app/lib/gamma0dteAlert.ts",
       "app/api/gamma-0dte/route.ts",
       "app/components/Gamma0dtePanel.tsx",
     ]) {
@@ -397,6 +463,11 @@ describe("gamma 0DTE isolation", () => {
       expect(text).not.toMatch(/from ["']@\/app\/lib\/telegram/);
       expect(text).not.toMatch(/sendTelegram/);
     }
+    const runner = readFileSync("app/lib/gamma0dteRun.ts", "utf8");
+    expect(runner).toContain("sendTelegramAlert");
+    expect(runner).not.toContain("sendTelegramAlertWithButton");
+    expect(runner).not.toContain("setTelegramWebhook");
+    expect(runner).not.toContain("deleteWebhook");
     expect(readFileSync("app/lib/bearerPaths.ts", "utf8")).toContain("/api/gamma-0dte");
     expect(candleSubscriptionSymbol(".SPXW261207P7200", "3m", false, "bid")).toBe(".SPXW261207P7200{=3m,price=bid}");
     expect(candleSubscriptionSymbol("SPX", "3m", true)).toBe("SPX{=3m,tho=true}");
@@ -404,7 +475,8 @@ describe("gamma 0DTE isolation", () => {
       manual: true,
       deps: { loadBars: () => Promise.reject(new Error("feed down")) },
     });
-    expect(result.log).toContain("PAPER ONLY, no Telegram");
+    expect(result.log).toContain("PAPER ONLY");
+    expect(result.log).not.toContain("telegram");
   });
 });
 
@@ -423,10 +495,11 @@ function quoteBook(
   rows: Array<[number, number, number, number, number]>,
   underlying: "SPX" | "QQQ" = "SPX",
   expiration = DAY,
+  putCall: "call" | "put" = "put",
 ): Map<string, QuotePrint[]> {
   const quotes = new Map<string, QuotePrint[]>();
-  const longKey = `${underlying}|${expiration}|${longStrike}|put`;
-  const shortKey = `${underlying}|${expiration}|${shortStrike}|put`;
+  const longKey = `${underlying}|${expiration}|${longStrike}|${putCall}`;
+  const shortKey = `${underlying}|${expiration}|${shortStrike}|${putCall}`;
   quotes.set(longKey, rows.map(([closeMs, bid, ask]) => ({ closeMs, bid, ask })));
   quotes.set(shortKey, rows.map(([closeMs, , , bid, ask]) => ({ closeMs, bid, ask })));
   return quotes;
