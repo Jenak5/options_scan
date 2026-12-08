@@ -13,6 +13,7 @@ import {
   barsFromCandles,
   buildLevelSet,
   capBook,
+  convertOpenQqq645Put,
   emptyGammaBook,
   emptyGammaDay,
   gammaPublicView,
@@ -28,6 +29,7 @@ import {
   sessionEligibility,
   simulateDay,
   storeSet,
+  tradesToReplay,
   type GammaAlertSend,
   type GammaBook,
   type GammaContract,
@@ -257,12 +259,13 @@ async function rebuild(
   nowMs: () => number,
 ): Promise<GammaBook> {
   if (deadline - nowMs() < 20_000) return book;
+  const replayDay: GammaDay = { ...day, trades: day.trades.map((trade) => convertOpenQqq645Put(trade)) };
   const bars = {
     SPX: await loadBars("SPX", day.date, deps),
     QQQ: await loadBars("QQQ", day.date, deps),
     TQQQ: await loadBars("TQQQ", day.date, deps),
   };
-  const quotes = await loadQuotes(quoteLegs(day), day.date, deps);
+  const quotes = await loadQuotes(quoteLegs(replayDay), day.date, deps);
   const sim = simulateDay({
     sessionDate: day.date,
     sets: day.sets,
@@ -271,9 +274,9 @@ async function rebuild(
     quotes,
     nowMs: Number.POSITIVE_INFINITY,
     mode: book.mode,
-    preservedSpreads: day.trades.filter((trade) => trade.structure === "spread"),
+    preservedSpreads: tradesToReplay(replayDay.trades),
   });
-  const next = applySimulation(day, sim, bars, settled);
+  const next = applySimulation(replayDay, sim, bars, settled);
   return replaceDay(book, next);
 }
 
@@ -298,9 +301,13 @@ function quoteLegs(day: GammaDay): QuoteLeg[] {
   }
   for (let i = 0; i < day.trades.length; i++) {
     const trade = day.trades[i];
-    if (trade.structure !== "spread" || trade.exitReason) continue;
-    add(trade.underlying, trade.longStrike, trade.kind);
-    add(trade.underlying, trade.shortStrike, trade.kind);
+    if (trade.exitReason) continue;
+    if (trade.structure === "spread") {
+      add(trade.underlying, trade.longStrike, trade.kind);
+      add(trade.underlying, trade.shortStrike, trade.kind);
+      continue;
+    }
+    if (trade.convertedFrom === "spread") add(trade.underlying, trade.longStrike, trade.kind);
   }
   return legs;
 }
