@@ -298,7 +298,7 @@ async function handleCron(request: NextRequest) {
         log.push(gamma.log);
       } catch (err) {
         const detail = err instanceof Error ? err.message.slice(0, 160) : "Gamma 0DTE update failed";
-        const line = `Gamma 0DTE update failed: ${detail} (PAPER ONLY, no Telegram)`;
+        const line = `Gamma 0DTE update failed: ${detail} (PAPER ONLY)`;
         console.info(line);
         log.push(line);
       }

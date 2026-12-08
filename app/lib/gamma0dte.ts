@@ -5,14 +5,18 @@ import { parseOccSymbol } from "@/app/lib/tastytradeMarketParse";
 import {
   GAMMA_FEES,
   roundCents,
+  singleLegFeeComponents,
+  singleLegFees,
   spreadFees,
   type FeeProduct,
 } from "@/app/lib/gamma0dteFees";
+import { formatGammaEntryAlert, formatGammaExitAlert } from "@/app/lib/gamma0dteAlert";
 
 /**
- * Gamma 0DTE breaks. Paper rules only. No orders, no Telegram.
- * Levels carry a source string so a later her-style layer or an external
- * map can be scored by the same function. This file does not fetch.
+ * Gamma 0DTE breaks. Paper rules only. No orders.
+ * A new entry is one long 0DTE call or put. Recorded debit spreads stay as stored.
+ * Paper mode sends entry and exit text through the scanner's existing Telegram sender.
+ * This file does not fetch and does not call Telegram.
  *
  * The stored book ships in mode "off". An admin route flips it to "proof" or "paper".
  * Core levels use source "core". Later add-ons pass their own source and are scored here.
@@ -25,6 +29,7 @@ export const GAMMA_DAILY_STOP_LOSSES = 2;
 export const GAMMA_FALSE_BREAK_BARS = 5;
 export const GAMMA_QUOTE_CARRY_BARS = 2;
 export const GAMMA_MAX_QUOTE_WIDTH = 0.25;
+/** Recorded spreads sold the short leg at this bid or better. A new single entry does not sell a leg. */
 export const GAMMA_MIN_SHORT_BID = 0.05;
 export const GAMMA_COVERAGE_MIN = 90;
 export const GAMMA_MIN_STRIKES = 20;
@@ -34,6 +39,8 @@ export const GAMMA_MAX_BREAKS = 8;
 export const GAMMA_ARCHIVE_DAYS = 30;
 export const GAMMA_TRADE_CAP = 400;
 export const GAMMA_EVENT_CAP = 4_000;
+/** Send log on the book. Level scores stay in the day events. */
+export const GAMMA_ALERT_EVENT_CAP = 200;
 /** The book's own calendar covers sessions through this New York date. After it, entries stop. */
 export const GAMMA_CALENDAR_THROUGH = "2027-01-31";
 /** Last session that may open a new paper trade. Jan 8, 2027 is included. */
@@ -51,6 +58,9 @@ export type GammaUnderlying = "SPX" | "QQQ";
 export type GammaSide = "above" | "below";
 export type GammaRegime = "+" | "-" | "unknown";
 export type GammaPhase = "idle" | "build-1" | "build-2" | "settle" | "peek";
+/** New entries are a single long option. Rows already in the book stay spreads. */
+export type GammaStructure = "single" | "spread";
+export type GammaAlertState = "sent" | "failed" | "skipped";
 
 export interface GammaContract {
   root: string;
@@ -177,8 +187,11 @@ export interface GammaTrade {
   underlying: GammaUnderlying;
   source: string;
   mode: GammaMode;
+  /** Missing on a book saved before single-leg entries. Those rows are spreads. */
+  structure: GammaStructure;
   kind: "call" | "put";
   longStrike: number;
+  /** Shelf the target uses. On a recorded spread this is also the short strike. */
   shortStrike: number;
   expiration: string;
   contracts: number;
@@ -221,11 +234,35 @@ export interface GammaDay {
   drawdownFlag: { SPX: boolean; QQQ: boolean; book: boolean };
 }
 
+export interface GammaAlertMark {
+  entry: GammaAlertState;
+  exit: GammaAlertState | null;
+}
+
+/** One Telegram attempt, or a skipped historical fill. Stored on the book, not in the level scores. */
+export interface GammaAlertEvent {
+  at: string;
+  tradeId: string;
+  kind: "entry" | "exit";
+  ok: boolean;
+  result: GammaAlertState;
+}
+
+export interface GammaAlertSend {
+  tradeId: string;
+  kind: "entry" | "exit";
+  text: string;
+}
+
 export interface GammaBook {
   version: 1;
   mode: GammaMode;
   updatedAt: string | null;
   days: GammaDay[];
+  /** False until this code has seen the book. Existing fills are marked skipped and not sent. */
+  alertsArmed: boolean;
+  alertMarks: Record<string, GammaAlertMark>;
+  alertEvents: GammaAlertEvent[];
 }
 
 export interface MacroRow {
@@ -276,7 +313,15 @@ const nyFormatter = new Intl.DateTimeFormat("en-US", {
 });
 
 export function emptyGammaBook(): GammaBook {
-  return { version: 1, mode: GAMMA_INITIAL_MODE, updatedAt: null, days: [] };
+  return {
+    version: 1,
+    mode: GAMMA_INITIAL_MODE,
+    updatedAt: null,
+    days: [],
+    alertsArmed: false,
+    alertMarks: {},
+    alertEvents: [],
+  };
 }
 
 export function emptyGammaDay(date: string): GammaDay {
@@ -909,6 +954,8 @@ export function simulateDay(input: {
   quotes: ReadonlyMap<string, readonly QuotePrint[]>;
   nowMs: number;
   mode: GammaMode;
+  /** Closed and open debit spreads already stored. They are not repriced into singles. */
+  preservedSpreads?: readonly GammaTrade[];
 }): DaySimulation {
   const tags = sessionTags(input.sessionDate);
   const levels: GammaLevel[] = [];
@@ -953,24 +1000,60 @@ function runUnderlying(
     .slice()
     .sort((a, b) => a.closeMs - b.closeMs);
   const sets = input.sets.filter((set) => set.underlying === underlying);
+  const preserved = (input.preservedSpreads ?? [])
+    .filter((trade) => trade.underlying === underlying && trade.structure === "spread")
+    .slice()
+    .sort((a, b) => a.entryCloseMs - b.entryCloseMs);
+  const consumed = new Set<string>();
   const traded = new Set<string>();
   let open: GammaTrade | null = null;
+  let frozenExit: GammaTrade | null = null;
   let streak = 0;
   let stopped = false;
   const expiration = input.sessionDate;
+  const notePnl = (trade: GammaTrade) => {
+    if ((trade.pnl ?? 0) < 0) {
+      streak += 1;
+      if (streak >= GAMMA_DAILY_STOP_LOSSES) stopped = true;
+    } else {
+      streak = 0;
+    }
+  };
+  const releaseFrozen = (throughMs: number | null) => {
+    if (!frozenExit) return;
+    if (throughMs != null && frozenExit.exitCloseMs != null && throughMs < frozenExit.exitCloseMs) return;
+    const done = frozenExit;
+    frozenExit = null;
+    open = null;
+    trades.push({ ...done });
+    notePnl(done);
+  };
+  const takePreserved = (bar: PriceBar) => {
+    if (open) return;
+    let due: GammaTrade | null = null;
+    for (let p = 0; p < preserved.length; p++) {
+      const trade = preserved[p];
+      if (consumed.has(trade.id)) continue;
+      if (trade.entryCloseMs > bar.closeMs) continue;
+      if (!due || trade.entryCloseMs < due.entryCloseMs) due = trade;
+    }
+    if (!due) return;
+    consumed.add(due.id);
+    traded.add(due.levelId);
+    const copy = { ...due };
+    open = copy;
+    frozenExit = copy.exitReason != null && copy.exitCloseMs != null ? copy : null;
+  };
   for (let i = 1; i < bars.length; i++) {
     const bar = bars[i];
     const prev = bars[i - 1];
-    if (open) {
+    takePreserved(bar);
+    releaseFrozen(bar.closeMs);
+    if (open && !frozenExit) {
       const managed = manageOpen(open, bar, bars, i, input.quotes, underlying, expiration);
       if (managed.closed) {
         trades.push(managed.trade);
-        if ((managed.trade.pnl ?? 0) < 0) {
-          streak += 1;
-          if (streak >= GAMMA_DAILY_STOP_LOSSES) stopped = true;
-        } else {
-          streak = 0;
-        }
+        notePnl(managed.trade);
         open = null;
       } else {
         open = managed.trade;
@@ -1001,7 +1084,10 @@ function runUnderlying(
     for (let w = 0; w < walls.length; w++) {
       const level = walls[w];
       if (!onOriginalSide(level, prev.c) || !closedBeyond(level, bar.c)) continue;
-      const reason = tradeBlock(block, active, level, stopped, traded);
+      const side = level.kind === "put-wall" ? "put" : "call";
+      const recorded = preserved.some((trade) => trade.levelId === level.id
+        || (trade.entryCloseMs === bar.closeMs && trade.longStrike === level.strike && trade.kind === side));
+      const reason = recorded ? "recorded spread" : tradeBlock(block, active, level, stopped, traded);
       if (reason) {
         skips.push({
           sessionDate: input.sessionDate,
@@ -1034,7 +1120,15 @@ function runUnderlying(
       }
     }
   }
+  releaseFrozen(null);
   if (open) trades.push(open);
+  for (let p = 0; p < preserved.length; p++) {
+    const trade = preserved[p];
+    if (consumed.has(trade.id)) continue;
+    trades.push({ ...trade });
+    if (trade.exitReason) notePnl(trade);
+    consumed.add(trade.id);
+  }
 }
 
 function tradeBlock(
@@ -1085,33 +1179,31 @@ function tryEntry(
     return { trade: null, skip: skipOf(level, bar, "regime unknown") };
   }
   const longStrike = level.strike;
-  const shortStrike = level.nextShelf as number;
-  const width = Math.abs(shortStrike - longStrike);
+  const shelf = level.nextShelf as number;
   const side = level.kind === "put-wall" ? "put" : "call";
   const longQuote = quoteAt(input.quotes, legKey(underlying, expiration, longStrike, side), bars, index, "back");
-  const shortQuote = quoteAt(input.quotes, legKey(underlying, expiration, shortStrike, side), bars, index, "back");
-  const reason = quoteSkip(longQuote, shortQuote, width);
-  if (reason || !longQuote || !shortQuote) return { trade: null, skip: skipOf(level, bar, reason ?? "missing quote") };
-  const debit = longQuote.ask - shortQuote.bid;
-  if (!(debit > 0)) return { trade: null, skip: skipOf(level, bar, "no debit") };
-  if (!(debit < width)) return { trade: null, skip: skipOf(level, bar, "debit above width") };
-  const count = Math.floor((GAMMA_DEBIT_CAP + 1e-6) / (debit * 100));
-  if (!Number.isInteger(count) || count < 1) return { trade: null, skip: skipOf(level, bar, "over cap") };
+  const reason = singleQuoteSkip(longQuote);
+  if (reason || !longQuote) return { trade: null, skip: skipOf(level, bar, reason ?? "missing quote") };
+  const ask = longQuote.ask;
+  if (!(ask > 0)) return { trade: null, skip: skipOf(level, bar, "no debit") };
+  const count = contractsUnderCap(ask, productFor(underlying), level.sessionDate);
+  if (count < 1) return { trade: null, skip: skipOf(level, bar, "over cap") };
   const trade: GammaTrade = {
     id: `${level.sessionDate}|${level.id}|${bar.closeMs}`,
     sessionDate: level.sessionDate,
     underlying,
     source: level.source,
     mode: input.mode,
+    structure: "single",
     kind: side,
     longStrike,
-    shortStrike,
+    shortStrike: shelf,
     expiration,
     contracts: count,
     entryCloseMs: bar.closeMs,
-    entryDebit: debit,
-    longAsk: longQuote.ask,
-    shortBid: shortQuote.bid,
+    entryDebit: ask,
+    longAsk: ask,
+    shortBid: 0,
     exitCloseMs: null,
     exitCredit: null,
     exitReason: null,
@@ -1139,18 +1231,28 @@ function skipOf(level: GammaLevel, bar: PriceBar, reason: string): GammaSkip {
   };
 }
 
-function quoteSkip(
-  longQuote: { bid: number; ask: number } | null,
-  shortQuote: { bid: number; ask: number } | null,
-  width: number,
-): string | null {
-  if (!longQuote || !shortQuote) return "missing quote";
-  if (longQuote.ask < longQuote.bid || shortQuote.ask < shortQuote.bid) return "crossed quote";
-  if (!(longQuote.ask > 0) || (longQuote.ask - longQuote.bid) / longQuote.ask > GAMMA_MAX_QUOTE_WIDTH + 1e-9) return "long width";
-  if (shortQuote.bid < GAMMA_MIN_SHORT_BID) return "short bid";
-  if (!(shortQuote.ask > 0) || (shortQuote.ask - shortQuote.bid) / shortQuote.ask > GAMMA_MAX_QUOTE_WIDTH + 1e-9) return "short width";
-  if (!(width > 0)) return "no shelf";
+function singleQuoteSkip(quote: { bid: number; ask: number } | null): string | null {
+  if (!quote) return "missing quote";
+  if (quote.ask < quote.bid) return "crossed quote";
+  if (!(quote.ask > 0) || (quote.ask - quote.bid) / quote.ask > GAMMA_MAX_QUOTE_WIDTH + 1e-9) return "long width";
   return null;
+}
+
+/**
+ * Whole contracts whose ask debit plus one-leg fees fit under the cap.
+ * The ask stands in for the unknown exit bid when the SEC fee is estimated.
+ * Zero means one contract costs more than the cap.
+ */
+export function contractsUnderCap(ask: number, product: FeeProduct, sessionDate: string): number {
+  if (!(ask > 0) || !Number.isFinite(ask)) return 0;
+  let count = Math.floor((GAMMA_DEBIT_CAP + 1e-6) / (ask * 100));
+  if (count > 500) count = 500;
+  while (count >= 1) {
+    const fees = singleLegFees({ product, contracts: count, sessionDate, closeSalePremium: ask });
+    if (fees && ask * 100 * count + fees.exact <= GAMMA_DEBIT_CAP + 1e-6) return count;
+    count -= 1;
+  }
+  return 0;
 }
 
 export function legKey(underlying: GammaUnderlying, expiration: string, strike: number, putCall: "call" | "put"): string {
@@ -1204,19 +1306,23 @@ function manageOpen(
   const clock = nyClock(bar.closeMs);
   const isFinal = clock != null && clock.minutes === FINAL_MINUTE;
   const stop = bar.closeMs > trade.entryCloseMs && onOriginalSide(level, bar.c);
-  const target = bar.closeMs > trade.entryCloseMs && trade.shortStrike != null && shelfReached(side, trade.shortStrike, bar.c);
-  if (!stop && !target && !isFinal && bar.closeMs === trade.entryCloseMs) {
-    return { trade: markSpread(trade, bar, bars, index, quotes, underlying, expiration, false), closed: false };
-  }
-  if (!stop && !target && !isFinal) {
-    return { trade: markSpread(trade, bar, bars, index, quotes, underlying, expiration, false), closed: false };
+  const target = bar.closeMs > trade.entryCloseMs && Number.isFinite(trade.shortStrike) && shelfReached(side, trade.shortStrike, bar.c);
+  const hold = !stop && !target && !isFinal;
+  if (hold) {
+    if (trade.structure === "spread") return { trade, closed: false };
+    return { trade: markOption(trade, bar, bars, index, quotes, underlying, expiration, false), closed: false };
   }
   const reason = target ? "target" : stop ? "stop" : "final";
   const priced = exitCredit(trade, bars, index, quotes, underlying, expiration);
-  if (!priced) return { trade: markSpread(trade, bar, bars, index, quotes, underlying, expiration, false), closed: false };
+  if (!priced) {
+    if (trade.structure === "spread") return { trade, closed: false };
+    return { trade: markOption(trade, bar, bars, index, quotes, underlying, expiration, false), closed: false };
+  }
   const fees = feeFor(trade, priced.longBid, trade.sessionDate);
   const pnl = fees == null ? null : roundCents((priced.credit - trade.entryDebit) * 100 * trade.contracts - fees.exact);
-  const marked = markSpread(trade, bar, bars, index, quotes, underlying, expiration, true);
+  const marked = trade.structure === "spread"
+    ? trade
+    : markOption(trade, bar, bars, index, quotes, underlying, expiration, true);
   return {
     closed: true,
     trade: {
@@ -1243,16 +1349,25 @@ function exitCredit(
     ?? quoteAt(quotes, legKey(underlying, expiration, trade.longStrike, trade.kind), bars, index, "forward");
   const shortQuote = quoteAt(quotes, legKey(underlying, expiration, trade.shortStrike, trade.kind), bars, index, "back")
     ?? quoteAt(quotes, legKey(underlying, expiration, trade.shortStrike, trade.kind), bars, index, "forward");
-  if (!longQuote || !shortQuote) return null;
+  if (trade.structure === "spread") {
+    if (!longQuote || !shortQuote) return null;
+    return {
+      credit: Math.max(0, longQuote.bid - shortQuote.ask),
+      longBid: longQuote.bid,
+      closeMs: bars[index].closeMs,
+      late: longQuote.late || shortQuote.late,
+    };
+  }
+  if (!longQuote) return null;
   return {
-    credit: Math.max(0, longQuote.bid - shortQuote.ask),
+    credit: Math.max(0, longQuote.bid),
     longBid: longQuote.bid,
     closeMs: bars[index].closeMs,
-    late: longQuote.late || shortQuote.late,
+    late: longQuote.late,
   };
 }
 
-function markSpread(
+function markOption(
   trade: GammaTrade,
   bar: PriceBar,
   bars: readonly PriceBar[],
@@ -1278,11 +1393,19 @@ function markSpread(
 }
 
 function feeFor(trade: GammaTrade, longBid: number, sessionDate: string) {
-  return spreadFees({
+  if (trade.structure === "spread") {
+    return spreadFees({
+      product: productFor(trade.underlying),
+      contracts: trade.contracts,
+      sessionDate,
+      openSalePremium: Math.max(0, trade.shortBid),
+      closeSalePremium: Math.max(0, longBid),
+    });
+  }
+  return singleLegFees({
     product: productFor(trade.underlying),
     contracts: trade.contracts,
     sessionDate,
-    openSalePremium: trade.shortBid,
     closeSalePremium: Math.max(0, longBid),
   });
 }
@@ -1469,7 +1592,8 @@ export interface GammaPublicView {
   name: string;
   mode: GammaMode;
   paperOnly: true;
-  telegram: false;
+  /** True when this book's mode sends entry and exit messages. */
+  telegram: boolean;
   sessionDate: string;
   tags: string[];
   levelsBySource: Record<string, GammaLevel[]>;
@@ -1481,7 +1605,16 @@ export interface GammaPublicView {
   sets: Array<Pick<LevelSet, "source" | "set" | "underlying" | "valid" | "rejectReason" | "coverage" | "regime" | "callWall" | "putWall" | "flip" | "late" | "spot">>;
   note: string;
   scheduleFetched: string;
-  fees: { spxPerSpread: number; qqqPerSpread: number; secPerDollar: number; tafPerContractSold: number; tafStartsOn: string };
+  alertEvents: GammaAlertEvent[];
+  fees: {
+    spxRoundTrip: number;
+    qqqRoundTrip: number;
+    spx: { commission: number; clearing: number; orf: number; cboe: number };
+    qqq: { commission: number; clearing: number; orf: number; commissionCap: number };
+    secPerDollar: number;
+    tafPerContractSold: number;
+    tafStartsOn: string;
+  };
 }
 
 export function gammaPublicView(book: GammaBook, now: Date = new Date()): GammaPublicView {
@@ -1499,7 +1632,7 @@ export function gammaPublicView(book: GammaBook, now: Date = new Date()): GammaP
     name: "Gamma 0DTE breaks (paper)",
     mode: book.mode,
     paperOnly: true,
-    telegram: false,
+    telegram: book.mode === "paper",
     sessionDate,
     tags: day?.tags ?? sessionTags(sessionDate),
     levelsBySource,
@@ -1522,15 +1655,34 @@ export function gammaPublicView(book: GammaBook, now: Date = new Date()): GammaP
       late: set.late,
       spot: set.spot,
     })),
-    note: "Paper only. No order is placed. No Telegram message is sent. Totals are this book only.",
+    note: "Paper only. No order is placed. A new entry buys one same-day call or put. In paper mode that entry and its exit send one Telegram message. Totals are this book only.",
     scheduleFetched: GAMMA_FEES.scheduleFetched,
-    fees: {
-      spxPerSpread: (GAMMA_FEES.SPX.openPerContract + GAMMA_FEES.SPX.closePerContract) * 2,
-      qqqPerSpread: (GAMMA_FEES.QQQ.openCommission + GAMMA_FEES.QQQ.openOtherPerContract + GAMMA_FEES.QQQ.closePerContract) * 2,
-      secPerDollar: GAMMA_FEES.secPerDollar,
-      tafPerContractSold: GAMMA_FEES.tafPerContractSold,
-      tafStartsOn: GAMMA_FEES.tafStartsOn,
+    alertEvents: book.alertEvents.slice(-20),
+    fees: feeCard(),
+  };
+}
+
+function feeCard(): GammaPublicView["fees"] {
+  const spx = singleLegFeeComponents("index");
+  const qqq = singleLegFeeComponents("equity");
+  return {
+    spxRoundTrip: spx?.roundTrip ?? 0,
+    qqqRoundTrip: qqq?.roundTrip ?? 0,
+    spx: {
+      commission: spx?.commission ?? 0,
+      clearing: spx?.clearing ?? 0,
+      orf: spx?.orf ?? 0,
+      cboe: spx?.cboe ?? 0,
     },
+    qqq: {
+      commission: qqq?.commission ?? 0,
+      clearing: qqq?.clearing ?? 0,
+      orf: qqq?.orf ?? 0,
+      commissionCap: qqq?.commissionCap ?? 0,
+    },
+    secPerDollar: GAMMA_FEES.secPerDollar,
+    tafPerContractSold: GAMMA_FEES.tafPerContractSold,
+    tafStartsOn: GAMMA_FEES.tafStartsOn,
   };
 }
 
@@ -1597,7 +1749,15 @@ export function parseGammaBook(text: string | null): GammaBook | null {
   }
   const mode = isGammaMode(record.mode) ? record.mode : "off";
   const updatedAt = typeof record.updatedAt === "string" ? record.updatedAt : null;
-  return { version: 1, mode, updatedAt, days };
+  return {
+    version: 1,
+    mode,
+    updatedAt,
+    days,
+    alertsArmed: record.alertsArmed === true,
+    alertMarks: parseAlertMarks(record.alertMarks),
+    alertEvents: parseAlertEvents(record.alertEvents),
+  };
 }
 
 function parseDay(value: unknown): GammaDay | null {
@@ -1735,6 +1895,7 @@ function parseTrade(value: unknown): GammaTrade | null {
     underlying: row.underlying,
     source: typeof row.source === "string" ? row.source : "",
     mode: row.mode,
+    structure: row.structure === "single" ? "single" : "spread",
     kind: row.kind,
     longStrike: num(row.longStrike) ?? 0,
     shortStrike: num(row.shortStrike) ?? 0,
@@ -1788,6 +1949,147 @@ function num(value: unknown): number | null {
 function numList(value: unknown): number[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is number => typeof item === "number" && Number.isFinite(item));
+}
+
+function alertState(value: unknown): GammaAlertState | null {
+  if (value === "sent" || value === "failed" || value === "skipped") return value;
+  return null;
+}
+
+function parseAlertMarks(value: unknown): GammaBook["alertMarks"] {
+  const out: GammaBook["alertMarks"] = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  const record = value as Record<string, unknown>;
+  for (const id of Object.keys(record)) {
+    const row = record[id];
+    if (!row || typeof row !== "object") continue;
+    const mark = row as Record<string, unknown>;
+    const entry = alertState(mark.entry);
+    if (!entry) continue;
+    out[id] = { entry, exit: alertState(mark.exit) };
+  }
+  return out;
+}
+
+function parseAlertEvents(value: unknown): GammaAlertEvent[] {
+  if (!Array.isArray(value)) return [];
+  const out: GammaAlertEvent[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const row = value[i] as Record<string, unknown> | null;
+    if (!row || typeof row !== "object") continue;
+    if ((row.kind !== "entry" && row.kind !== "exit") || typeof row.tradeId !== "string") continue;
+    const result = alertState(row.result);
+    if (!result) continue;
+    out.push({
+      at: typeof row.at === "string" ? row.at : "",
+      tradeId: row.tradeId,
+      kind: row.kind,
+      ok: row.ok === true,
+      result,
+    });
+  }
+  return out;
+}
+
+/**
+ * A closed spread is copied back as stored. An open spread keeps the managed
+ * row when the simulator still has it as a spread, and the stored row otherwise.
+ */
+export function overlayStoredSpreads(stored: GammaBook, next: GammaBook): GammaBook {
+  const prior = new Map<string, GammaTrade>();
+  for (let d = 0; d < stored.days.length; d++) {
+    const trades = stored.days[d].trades;
+    for (let t = 0; t < trades.length; t++) {
+      if (trades[t].structure === "spread") prior.set(trades[t].id, trades[t]);
+    }
+  }
+  if (prior.size === 0) return next;
+  const days = next.days.map((day) => ({ ...day, trades: day.trades.slice() }));
+  const byDate = new Map(days.map((day) => [day.date, day]));
+  for (let d = 0; d < days.length; d++) {
+    days[d].trades = days[d].trades.map((trade) => {
+      const old = prior.get(trade.id);
+      if (!old) return trade;
+      prior.delete(trade.id);
+      if (old.exitReason) return { ...old };
+      return trade.structure === "spread" ? trade : { ...old };
+    });
+  }
+  const leftover = Array.from(prior.values());
+  for (let i = 0; i < leftover.length; i++) {
+    const trade = leftover[i];
+    let day = byDate.get(trade.sessionDate);
+    if (!day) {
+      day = emptyGammaDay(trade.sessionDate);
+      days.push(day);
+      byDate.set(trade.sessionDate, day);
+    }
+    if (!day.trades.some((row) => row.id === trade.id)) day.trades.push({ ...trade });
+  }
+  return { ...next, days };
+}
+
+/**
+ * Claim each new paper single once. Trades already in the book when alerts
+ * arm, and every spread, are marked skipped and are not sent.
+ */
+export function planGammaAlerts(stored: GammaBook, next: GammaBook, at: string): { book: GammaBook; sends: GammaAlertSend[] } {
+  const marks: Record<string, { entry: GammaAlertState | null; exit: GammaAlertState | null }> = {};
+  for (const id of Object.keys(stored.alertMarks)) {
+    const mark = stored.alertMarks[id];
+    marks[id] = { entry: mark.entry, exit: mark.exit };
+  }
+  const events = stored.alertEvents.slice();
+  const sends: GammaAlertSend[] = [];
+  const skip = (trade: GammaTrade) => {
+    const prior = marks[trade.id];
+    const entry = prior?.entry ?? "skipped";
+    let exit = prior?.exit ?? null;
+    if (!prior?.entry) {
+      events.push({ at, tradeId: trade.id, kind: "entry", ok: false, result: "skipped" });
+    }
+    if (trade.exitReason && !prior?.exit) {
+      exit = "skipped";
+      events.push({ at, tradeId: trade.id, kind: "exit", ok: false, result: "skipped" });
+    }
+    marks[trade.id] = { entry, exit };
+  };
+  if (stored.alertsArmed !== true) {
+    for (let d = 0; d < stored.days.length; d++) {
+      for (let t = 0; t < stored.days[d].trades.length; t++) skip(stored.days[d].trades[t]);
+    }
+  }
+  const trades = next.days.flatMap((day) => day.trades);
+  for (let i = 0; i < trades.length; i++) {
+    const trade = trades[i];
+    if (trade.structure !== "single" || trade.mode !== "paper" || next.mode !== "paper") {
+      skip(trade);
+      continue;
+    }
+    let mark = marks[trade.id] ?? { entry: null, exit: null };
+    if (!mark.entry) {
+      mark = { entry: "sent", exit: mark.exit };
+      marks[trade.id] = mark;
+      sends.push({ tradeId: trade.id, kind: "entry", text: formatGammaEntryAlert(trade) });
+    }
+    if (trade.exitReason && !mark.exit) {
+      mark = { ...mark, exit: "sent" };
+      marks[trade.id] = mark;
+      sends.push({ tradeId: trade.id, kind: "exit", text: formatGammaExitAlert(trade) });
+    }
+  }
+  const live = new Set(trades.map((trade) => trade.id));
+  const alertMarks: GammaBook["alertMarks"] = {};
+  for (const id of Object.keys(marks)) {
+    if (!live.has(id)) continue;
+    const mark = marks[id];
+    if (!mark.entry) continue;
+    alertMarks[id] = { entry: mark.entry, exit: mark.exit };
+  }
+  return {
+    book: { ...next, alertsArmed: true, alertMarks, alertEvents: events.slice(-GAMMA_ALERT_EVENT_CAP) },
+    sends: next.mode === "paper" ? sends : [],
+  };
 }
 
 export function holidaySkip(now: Date): boolean {

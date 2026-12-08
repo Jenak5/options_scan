@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { formatGammaTradeLabel, type GammaAlertTrade } from "@/app/lib/gamma0dteAlert";
 
 interface Level {
   source: string;
@@ -13,19 +14,9 @@ interface Level {
   nextShelf: number | null;
 }
 
-interface Trade {
+interface Trade extends GammaAlertTrade {
   id: string;
-  underlying: string;
-  source: string;
-  kind: string;
-  longStrike: number;
-  shortStrike: number;
-  contracts: number;
-  entryDebit: number;
-  exitReason: string | null;
-  pnl: number | null;
-  fees: number | null;
-  mode: string;
+  exitReason: GammaAlertTrade["exitReason"];
 }
 
 interface EventRow {
@@ -72,7 +63,16 @@ interface View {
   sessionDate: string;
   tags: string[];
   scheduleFetched: string;
-  fees: { spxPerSpread: number; qqqPerSpread: number; tafStartsOn: string };
+  fees: {
+    spxRoundTrip: number;
+    qqqRoundTrip: number;
+    spx: { commission: number; clearing: number; orf: number; cboe: number };
+    qqq: { commission: number; clearing: number; orf: number; commissionCap: number };
+    secPerDollar: number;
+    tafPerContractSold: number;
+    tafStartsOn: string;
+  };
+  alertEvents?: Array<{ kind: string; result: string; tradeId: string }>;
   eligibility: { eligible: boolean; reason: string | null; tags: string[] } | null;
   levelsBySource: Record<string, Level[]>;
   trades: Trade[];
@@ -107,7 +107,7 @@ export function Gamma0dtePanel() {
     <section style={{ marginBottom: 28, padding: 16, border: "1px solid rgba(6,182,212,0.25)", borderRadius: 10, background: "rgba(6,182,212,0.04)" }}>
       <h2 style={{ margin: "0 0 6px", fontSize: 18 }}>Gamma 0DTE breaks (paper)</h2>
       <p style={{ margin: "0 0 12px", color: "#94a3b8", fontSize: 14 }}>
-        Paper only. No order is placed. No Telegram message is sent. Totals stay in this book.
+        Paper only. No order is placed. A new entry buys one same-day call or put at the broken wall. In paper mode, the entry and the exit each send one Telegram message. Totals stay in this book.
       </p>
       {error ? <p style={{ color: "#f87171" }}>{error}</p> : null}
       {!view && !error ? <p style={{ color: "#94a3b8" }}>Loading the gamma book.</p> : null}
@@ -128,8 +128,11 @@ function Body({ view }: { view: View }) {
         {view.eligibility ? ` · ${view.eligibility.eligible ? "entries allowed" : view.eligibility.reason}` : ""}
       </p>
       <p style={{ margin: 0, color: "#94a3b8", fontSize: 13 }}>
-        Fee schedule fetched {view.scheduleFetched}. SPX spread ${view.fees.spxPerSpread.toFixed(2)} before SEC.
-        QQQ spread ${view.fees.qqqPerSpread.toFixed(2)} before the $10 leg cap and SEC. FINRA TAF from {view.fees.tafStartsOn}.
+        Fee schedule fetched {view.scheduleFetched}. One SPX contract ${money(view.fees.spxRoundTrip)} before SEC:
+        commission {money(view.fees.spx.commission)}, clearing {money(view.fees.spx.clearing)}, ORF {money(view.fees.spx.orf)}, Cboe {money(view.fees.spx.cboe)}.
+        One QQQ contract {money(view.fees.qqqRoundTrip)} before SEC and the {money(view.fees.qqq.commissionCap)} commission cap:
+        commission {money(view.fees.qqq.commission)}, clearing {money(view.fees.qqq.clearing)}, ORF {money(view.fees.qqq.orf)}.
+        SEC {view.fees.secPerDollar} per dollar of the sale. FINRA TAF {view.fees.tafPerContractSold} per contract sold from {view.fees.tafStartsOn}.
       </p>
       <h3 style={{ margin: 0, fontSize: 15 }}>Levels by source</h3>
       {sources.length === 0 ? <p style={{ margin: 0, color: "#94a3b8" }}>No levels stored for this day.</p> : sources.map((source) => (
@@ -162,11 +165,7 @@ function Body({ view }: { view: View }) {
       {view.trades.length === 0 ? <p style={{ margin: 0, color: "#94a3b8" }}>No paper trades.</p> : (
         <ul style={{ margin: 0, paddingLeft: 18, fontSize: 14 }}>
           {view.trades.map((trade) => (
-            <li key={trade.id}>
-              {trade.mode} {trade.underlying} {trade.kind} {trade.longStrike}/{trade.shortStrike} × {trade.contracts} debit {trade.entryDebit.toFixed(2)}
-              {trade.exitReason ? ` ${trade.exitReason} P&L ${trade.pnl ?? "—"}` : " open"}
-              {trade.fees != null ? ` fees ${trade.fees.toFixed(2)}` : ""}
-            </li>
+            <li key={trade.id}>{formatGammaTradeLabel(trade)}</li>
           ))}
         </ul>
       )}
@@ -175,6 +174,11 @@ function Body({ view }: { view: View }) {
         {breaks.length} confirmed breaks. {breaks.filter((event) => event.falseBreak).length} false at 5 bars.
         {breaks.length === 0 ? "" : ` Sources: ${Array.from(new Set(breaks.map((event) => event.source))).join(", ")}.`}
       </p>
+      {(view.alertEvents ?? []).length > 0 ? (
+        <p style={{ margin: 0, color: "#94a3b8", fontSize: 13 }}>
+          Telegram {(view.alertEvents ?? []).slice(-3).map((event) => `${event.result} ${event.kind}`).join(", ")}.
+        </p>
+      ) : null}
       <h3 style={{ margin: 0, fontSize: 15 }}>Running totals</h3>
       <ul style={{ margin: 0, paddingLeft: 18, fontSize: 14 }}>
         {view.totals.map((row) => (
@@ -186,4 +190,8 @@ function Body({ view }: { view: View }) {
       </ul>
     </div>
   );
+}
+
+function money(value: number): string {
+  return `$${value.toFixed(2)}`;
 }
