@@ -58,8 +58,15 @@ export type GammaUnderlying = "SPX" | "QQQ";
 export type GammaSide = "above" | "below";
 export type GammaRegime = "+" | "-" | "unknown";
 export type GammaPhase = "idle" | "build-1" | "build-2" | "settle" | "peek";
-/** New entries are a single long option. Rows already in the book stay spreads. */
+/** New entries are a single long option. Stored spreads stay spreads, except one open QQQ put. */
 export type GammaStructure = "single" | "spread";
+
+/**
+ * The open QQQ 645/641 put spread entered at 9:42 AM CT on 2026-12-08.
+ * Later scans keep this one row as the long 645 put. A closed row with this
+ * id is left alone.
+ */
+export const QQQ_645_PUT_SPREAD_ID = "2026-12-08|core|1|QQQ|put-wall|645|645|1796744520000";
 export type GammaAlertState = "sent" | "failed" | "skipped";
 
 export interface GammaContract {
@@ -209,6 +216,12 @@ export interface GammaTrade {
   levelId: string;
   spreadMfe: number | null;
   spreadMae: number | null;
+  /** Set when this open spread was rewritten as its long option. */
+  convertedFrom?: "spread" | null;
+  /** Contract count on the spread before that rewrite. */
+  originalContracts?: number | null;
+  /** Set when an exit rule fired and the long option quote was missing. */
+  exitQuote?: "unknown" | null;
 }
 
 export interface GammaSkip {
@@ -954,7 +967,10 @@ export function simulateDay(input: {
   quotes: ReadonlyMap<string, readonly QuotePrint[]>;
   nowMs: number;
   mode: GammaMode;
-  /** Closed and open debit spreads already stored. They are not repriced into singles. */
+  /**
+   * Stored spreads, plus the converted QQQ 645 put, replayed as themselves.
+   * Other singles are not passed here. The simulator does not open a second row.
+   */
   preservedSpreads?: readonly GammaTrade[];
 }): DaySimulation {
   const tags = sessionTags(input.sessionDate);
@@ -986,7 +1002,7 @@ export function simulateDay(input: {
     }
   }
   const flagged = drawdownFlags(trades, input);
-  return { events, trades, skips, drawdownFlag: flagged };
+  return { events, trades: withoutDuplicateConvertedPut(trades), skips, drawdownFlag: flagged };
 }
 
 function runUnderlying(
@@ -1000,9 +1016,8 @@ function runUnderlying(
     .slice()
     .sort((a, b) => a.closeMs - b.closeMs);
   const sets = input.sets.filter((set) => set.underlying === underlying);
-  const preserved = (input.preservedSpreads ?? [])
-    .filter((trade) => trade.underlying === underlying && trade.structure === "spread")
-    .slice()
+  const preserved = tradesToReplay(input.preservedSpreads ?? [])
+    .filter((trade) => trade.underlying === underlying)
     .sort((a, b) => a.entryCloseMs - b.entryCloseMs);
   const consumed = new Set<string>();
   const traded = new Set<string>();
@@ -1086,6 +1101,7 @@ function runUnderlying(
       if (!onOriginalSide(level, prev.c) || !closedBeyond(level, bar.c)) continue;
       const side = level.kind === "put-wall" ? "put" : "call";
       const recorded = preserved.some((trade) => trade.levelId === level.id
+        || trade.id === `${input.sessionDate}|${level.id}|${bar.closeMs}`
         || (trade.entryCloseMs === bar.closeMs && trade.longStrike === level.strike && trade.kind === side));
       const reason = recorded ? "recorded spread" : tradeBlock(block, active, level, stopped, traded);
       if (reason) {
@@ -1316,6 +1332,21 @@ function manageOpen(
   const priced = exitCredit(trade, bars, index, quotes, underlying, expiration);
   if (!priced) {
     if (trade.structure === "spread") return { trade, closed: false };
+    if (trade.convertedFrom === "spread") {
+      return {
+        closed: true,
+        trade: {
+          ...markOption(trade, bar, bars, index, quotes, underlying, expiration, false),
+          exitCloseMs: bar.closeMs,
+          exitCredit: null,
+          exitReason: reason,
+          latePrice: false,
+          fees: null,
+          pnl: null,
+          exitQuote: "unknown",
+        },
+      };
+    }
     return { trade: markOption(trade, bar, bars, index, quotes, underlying, expiration, false), closed: false };
   }
   const fees = feeFor(trade, priced.longBid, trade.sessionDate);
@@ -1889,7 +1920,7 @@ function parseTrade(value: unknown): GammaTrade | null {
   const contracts = num(row.contracts);
   const entryDebit = num(row.entryDebit);
   if (contracts == null || entryDebit == null) return null;
-  return {
+  const trade: GammaTrade = {
     id: row.id,
     sessionDate: typeof row.sessionDate === "string" ? row.sessionDate : "",
     underlying: row.underlying,
@@ -1915,7 +1946,11 @@ function parseTrade(value: unknown): GammaTrade | null {
     levelId: typeof row.levelId === "string" ? row.levelId : "",
     spreadMfe: num(row.spreadMfe),
     spreadMae: num(row.spreadMae),
+    convertedFrom: row.convertedFrom === "spread" ? "spread" : null,
+    originalContracts: num(row.originalContracts),
+    exitQuote: row.exitQuote === "unknown" ? "unknown" : null,
   };
+  return convertOpenQqq645Put(trade);
 }
 
 function parseSkip(value: unknown): GammaSkip | null {
@@ -1992,8 +2027,67 @@ function parseAlertEvents(value: unknown): GammaAlertEvent[] {
 }
 
 /**
+ * Rewrite the one open QQQ 645/641 put spread as the long 645 put.
+ * A second call is a no-op. A closed row with this id is not rewritten.
+ * The shelf stays in shortStrike. Entry debit and the ask are the stored 645 put ask.
+ * Size is the largest whole count whose ask debit plus one-leg fees fit the cap.
+ */
+export function convertOpenQqq645Put(trade: GammaTrade): GammaTrade {
+  if (trade.id !== QQQ_645_PUT_SPREAD_ID) return trade;
+  if (trade.exitReason != null || trade.exitCloseMs != null) return trade;
+  if (trade.structure === "single" && trade.convertedFrom === "spread") return trade;
+  if (trade.structure !== "spread") return trade;
+  const ask = trade.longAsk > 0 ? trade.longAsk : 2.45;
+  const sessionDate = /^\d{4}-\d{2}-\d{2}$/.test(trade.sessionDate) ? trade.sessionDate : "2026-12-08";
+  const resized = contractsUnderCap(ask, "equity", sessionDate);
+  return {
+    ...trade,
+    structure: "single",
+    entryDebit: ask,
+    longAsk: ask,
+    shortBid: 0,
+    contracts: resized >= 1 ? resized : trade.contracts,
+    convertedFrom: "spread",
+    originalContracts: trade.originalContracts ?? trade.contracts,
+    exitQuote: null,
+  };
+}
+
+/** Stored spreads, and the converted 645 put, are replayed. New singles are not. */
+export function tradesToReplay(trades: readonly GammaTrade[]): GammaTrade[] {
+  return trades
+    .map((trade) => convertOpenQqq645Put(trade))
+    .filter((trade) => trade.structure === "spread" || trade.convertedFrom === "spread");
+}
+
+function withoutDuplicateConvertedPut(trades: readonly GammaTrade[]): GammaTrade[] {
+  const hits = trades.filter((trade) => trade.id === QQQ_645_PUT_SPREAD_ID);
+  if (hits.length === 0) return trades.slice();
+  const singles = hits.filter((trade) => trade.structure === "single");
+  const keep = singles.find((trade) => trade.convertedFrom === "spread" && trade.exitReason != null)
+    ?? singles.find((trade) => trade.convertedFrom === "spread")
+    ?? singles.find((trade) => trade.exitReason != null)
+    ?? singles[singles.length - 1]
+    ?? convertOpenQqq645Put(hits[0]);
+  let used = false;
+  const out: GammaTrade[] = [];
+  for (let i = 0; i < trades.length; i++) {
+    const trade = trades[i];
+    if (trade.id !== QQQ_645_PUT_SPREAD_ID) {
+      out.push(trade);
+      continue;
+    }
+    if (used) continue;
+    used = true;
+    out.push(keep);
+  }
+  return out;
+}
+
+/**
  * A closed spread is copied back as stored. An open spread keeps the managed
  * row when the simulator still has it as a spread, and the stored row otherwise.
+ * The converted QQQ 645 put is not put back to a spread, and its row is not copied twice.
  */
 export function overlayStoredSpreads(stored: GammaBook, next: GammaBook): GammaBook {
   const prior = new Map<string, GammaTrade>();
@@ -2003,28 +2097,34 @@ export function overlayStoredSpreads(stored: GammaBook, next: GammaBook): GammaB
       if (trades[t].structure === "spread") prior.set(trades[t].id, trades[t]);
     }
   }
-  if (prior.size === 0) return next;
   const days = next.days.map((day) => ({ ...day, trades: day.trades.slice() }));
   const byDate = new Map(days.map((day) => [day.date, day]));
-  for (let d = 0; d < days.length; d++) {
-    days[d].trades = days[d].trades.map((trade) => {
-      const old = prior.get(trade.id);
-      if (!old) return trade;
-      prior.delete(trade.id);
-      if (old.exitReason) return { ...old };
-      return trade.structure === "spread" ? trade : { ...old };
-    });
-  }
-  const leftover = Array.from(prior.values());
-  for (let i = 0; i < leftover.length; i++) {
-    const trade = leftover[i];
-    let day = byDate.get(trade.sessionDate);
-    if (!day) {
-      day = emptyGammaDay(trade.sessionDate);
-      days.push(day);
-      byDate.set(trade.sessionDate, day);
+  if (prior.size > 0) {
+    for (let d = 0; d < days.length; d++) {
+      days[d].trades = days[d].trades.map((trade) => {
+        const old = prior.get(trade.id);
+        if (!old) return trade;
+        prior.delete(trade.id);
+        if (old.exitReason) return { ...old };
+        if (trade.id === QQQ_645_PUT_SPREAD_ID && trade.structure === "single") return trade;
+        if (trade.id === QQQ_645_PUT_SPREAD_ID) return convertOpenQqq645Put(old);
+        return trade.structure === "spread" ? trade : { ...old };
+      });
     }
-    if (!day.trades.some((row) => row.id === trade.id)) day.trades.push({ ...trade });
+    const leftover = Array.from(prior.values());
+    for (let i = 0; i < leftover.length; i++) {
+      const trade = convertOpenQqq645Put(leftover[i]);
+      let day = byDate.get(trade.sessionDate);
+      if (!day) {
+        day = emptyGammaDay(trade.sessionDate);
+        days.push(day);
+        byDate.set(trade.sessionDate, day);
+      }
+      if (!day.trades.some((row) => row.id === trade.id)) day.trades.push({ ...trade });
+    }
+  }
+  for (let d = 0; d < days.length; d++) {
+    days[d].trades = withoutDuplicateConvertedPut(days[d].trades);
   }
   return { ...next, days };
 }
@@ -2062,6 +2162,10 @@ export function planGammaAlerts(stored: GammaBook, next: GammaBook, at: string):
   const trades = next.days.flatMap((day) => day.trades);
   for (let i = 0; i < trades.length; i++) {
     const trade = trades[i];
+    if (trade.id === QQQ_645_PUT_SPREAD_ID && trade.convertedFrom === "spread" && !marks[trade.id]?.entry) {
+      marks[trade.id] = { entry: "skipped", exit: marks[trade.id]?.exit ?? null };
+      events.push({ at, tradeId: trade.id, kind: "entry", ok: false, result: "skipped" });
+    }
     if (trade.structure !== "single" || trade.mode !== "paper" || next.mode !== "paper") {
       skip(trade);
       continue;
@@ -2073,9 +2177,16 @@ export function planGammaAlerts(stored: GammaBook, next: GammaBook, at: string):
       sends.push({ tradeId: trade.id, kind: "entry", text: formatGammaEntryAlert(trade) });
     }
     if (trade.exitReason && !mark.exit) {
-      mark = { ...mark, exit: "sent" };
-      marks[trade.id] = mark;
-      sends.push({ tradeId: trade.id, kind: "exit", text: formatGammaExitAlert(trade) });
+      const unpricedPut = trade.id === QQQ_645_PUT_SPREAD_ID && (trade.exitQuote === "unknown" || trade.exitCredit == null);
+      if (unpricedPut) {
+        mark = { ...mark, exit: "skipped" };
+        marks[trade.id] = mark;
+        events.push({ at, tradeId: trade.id, kind: "exit", ok: false, result: "skipped" });
+      } else {
+        mark = { ...mark, exit: "sent" };
+        marks[trade.id] = mark;
+        sends.push({ tradeId: trade.id, kind: "exit", text: formatGammaExitAlert(trade) });
+      }
     }
   }
   const live = new Set(trades.map((trade) => trade.id));
