@@ -10,8 +10,9 @@
  * SPX open 1.72 = 1.00 commission + 0.10 clearing + 0.02 ORF + 0.60 Cboe index fee.
  * SPX close 0.72 = 0 + 0.10 + 0.02 + 0.60. Commission is opening only. No per-leg cap.
  * One SPX contract round trip is 2.44 before SEC and TAF. A recorded spread is two of those.
- * QQQ open 1.12 = 1.00 commission + 0.10 + 0.02, close 0.12. Opening commission
- * is capped at $10 per leg. One QQQ contract round trip is 1.24 before the cap, SEC, and TAF.
+ * QQQ, SPY, and TQQQ open 1.12 = 1.00 commission + 0.10 + 0.02, close 0.12.
+ * Opening commission is capped at $10 per leg. One equity contract round trip
+ * is 1.24 before the cap, SEC, and TAF. SPY and TQQQ use this equity schedule.
  * The calls book and the AVWAP book stay on their own $0.65 fee.
  */
 

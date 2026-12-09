@@ -15,6 +15,7 @@ import {
 import {
   GAMMA_INITIAL_MODE,
   GAMMA_SOURCE_CORE,
+  GAMMA_SOURCE_QQQ_MAPPED,
   barsFromCandles,
   buildLevelSet,
   closedBeyond,
@@ -22,9 +23,13 @@ import {
   emptyGammaDay,
   entryBlockReason,
   levelOf,
+  mapQqqPrice,
+  mapQqqSetToTqqq,
   nyWallTimeMs,
   onOriginalSide,
   pickWalls,
+  paperTotals,
+  parseGammaBook,
   rebuildDay,
   regimeFor,
   scoreLevel,
@@ -40,6 +45,7 @@ import {
   type PriceBar,
   type QuotePrint,
 } from "@/app/lib/gamma0dte";
+import { formatGammaEntryAlert } from "@/app/lib/gamma0dteAlert";
 import { runGamma0dte } from "@/app/lib/gamma0dteRun";
 
 const DAY = "2026-12-08";
@@ -433,14 +439,200 @@ describe("Dec 7 SPX replay", () => {
     const day = emptyGammaDay(date);
     const rebuilt = rebuildDay(day, {
       sessionDate: date, sets: [set], bars: { SPX: bars, QQQ: [] }, quotes, nowMs: final + 1, mode: "paper",
-    }, { SPX: bars, QQQ: [], TQQQ: [] }, true);
+    }, { SPX: bars, QQQ: [], SPY: [], TQQQ: [] }, true);
     const caughtUp = rebuildDay(day, {
       sessionDate: date, sets: [set], bars: { SPX: bars, QQQ: [] }, quotes, nowMs: final + 1, mode: "paper",
-    }, { SPX: bars, QQQ: [], TQQQ: [] }, true);
+    }, { SPX: bars, QQQ: [], SPY: [], TQQQ: [] }, true);
     expect(JSON.stringify(caughtUp.trades)).toBe(JSON.stringify(rebuilt.trades));
     expect(rebuilt.settled).toBe(true);
   });
 });
+
+describe("SPY and TQQQ gamma books", () => {
+  it("builds SPY from its own root and leaves a thin TQQQ chain invalid", () => {
+    const spyRows: GammaContract[] = [];
+    for (let i = 1; i <= 24; i++) {
+      spyRows.push(contract("SPY", DAY, 700 + i, "call", 10 + (i === 8 ? 500 : i), 700));
+      spyRows.push(contract("SPY", DAY, 700 - i, "put", -(10 + (i === 8 ? 500 : i)), 700));
+    }
+    spyRows.push(contract("QQQ", DAY, 712, "call", 50_000, 700));
+    const spy = buildLevelSet({
+      underlying: "SPY", source: GAMMA_SOURCE_CORE, set: 1, sessionDate: DAY,
+      builtAtMs: at(DAY, 9, 50), spot: 700, dataCloseMs: at(DAY, 9, 45), contracts: spyRows,
+    });
+    expect(spy.valid).toBe(true);
+    expect(spy.basis).toBe("own");
+    expect(spy.callWall).toBe(708);
+    expect(spy.callWall).not.toBe(712);
+    expect(spy.levels.every((level) => level.entrySkip == null && level.mappedPrice == null)).toBe(true);
+    const thin: GammaContract[] = [];
+    for (let i = 1; i <= 4; i++) {
+      thin.push(contract("TQQQ", DAY, 50 + i * 0.5, "call", 20, 50));
+      thin.push(contract("TQQQ", DAY, 50 - i * 0.5, "put", -20, 50));
+    }
+    const own = buildLevelSet({
+      underlying: "TQQQ", source: GAMMA_SOURCE_CORE, set: 1, sessionDate: DAY,
+      builtAtMs: at(DAY, 9, 50), spot: 50, dataCloseMs: at(DAY, 9, 45), contracts: thin,
+    });
+    expect(own.valid).toBe(false);
+    expect(own.rejectReason).toBe("few strikes");
+    expect(own.usableStrikes).toBeLessThan(20);
+    const dense: GammaContract[] = [];
+    for (let i = 1; i <= 30; i++) {
+      dense.push(contract("TQQQ", DAY, 200 + i * 0.5, "call", 10 + (i === 10 ? 400 : i), 200));
+      dense.push(contract("TQQQ", DAY, 200 - i * 0.5, "put", -(10 + (i === 10 ? 400 : i)), 200));
+    }
+    const passed = buildLevelSet({
+      underlying: "TQQQ", source: GAMMA_SOURCE_CORE, set: 1, sessionDate: DAY,
+      builtAtMs: at(DAY, 9, 50), spot: 200, dataCloseMs: at(DAY, 9, 45), contracts: dense,
+    });
+    expect(passed.valid).toBe(true);
+    expect(passed.basis).toBe("own");
+    expect(passed.source).toBe(GAMMA_SOURCE_CORE);
+  });
+
+  it("maps QQQ walls onto TQQQ by the 3x daily move and buys one listed call", () => {
+    const qqq = qqqSet();
+    const own = buildLevelSet({
+      underlying: "TQQQ", source: "core", set: 1, sessionDate: DAY, builtAtMs: at(DAY, 9, 50),
+      spot: 50, dataCloseMs: at(DAY, 9, 45), contracts: [],
+    });
+    own.rejectReason = "few strikes";
+    own.usableStrikes = 6;
+    const listed: number[] = [];
+    for (let strike = 40; strike <= 60; strike += 0.5) listed.push(strike);
+    const mapped = mapQqqSetToTqqq({
+      qqq,
+      own,
+      tqqqSpot: 50,
+      tqqqDataCloseMs: at(DAY, 9, 45),
+      builtAtMs: at(DAY, 9, 50),
+      listedStrikes: listed,
+    });
+    expect(mapped.valid).toBe(true);
+    expect(mapped.underlying).toBe("TQQQ");
+    expect(mapped.source).toBe(GAMMA_SOURCE_QQQ_MAPPED);
+    expect(mapped.basis).toBe("qqq-mapped");
+    expect(mapped.basisNote).toMatch(/not TQQQ gamma/);
+    expect(mapped.basisNote).toMatch(/few strikes/);
+    expect(mapped.basisNote).toMatch(/3 times/);
+    expect(mapped.callWall).toBeCloseTo(mapQqqPrice(600, 610, 50) as number, 8);
+    expect(mapped.callWall).toBe(52.5);
+    expect(mapped.putWall).toBe(47.5);
+    const call = mapped.levels.find((level) => level.kind === "call-wall");
+    expect(call).toMatchObject({ tradable: true, strike: 52.5, entrySkip: null, underlying: "TQQQ" });
+    expect(call?.mappedPrice).toBeCloseTo(52.5, 8);
+    expect(call?.nextShelf).toBeCloseTo(53.5, 8);
+    const bars = [bar(DAY, 10, 0, 51), bar(DAY, 10, 3, 53)];
+    const opened = simulateDay({
+      sessionDate: DAY,
+      sets: [mapped],
+      bars: { TQQQ: bars },
+      quotes: quoteBook(52.5, 53.5, [[bars[1].closeMs, 1.2, 1.4, 0.2, 0.3]], "TQQQ", DAY, "call"),
+      nowMs: bars[1].closeMs + 1,
+      mode: "paper",
+    });
+    expect(opened.trades).toHaveLength(1);
+    expect(opened.trades[0]).toMatchObject({
+      underlying: "TQQQ", structure: "single", kind: "call", longStrike: 52.5, shortBid: 0, entryDebit: 1.4,
+    });
+    expect(opened.trades[0].shortStrike).toBeCloseTo(53.5, 8);
+    const alert = formatGammaEntryAlert(opened.trades[0]);
+    expect(alert).toContain("TQQQ");
+    expect(alert).toContain("<b>CALL</b>");
+    expect(alert).not.toMatch(/spread/i);
+    const fees = singleLegFees({ product: "equity", contracts: opened.trades[0].contracts, sessionDate: DAY, closeSalePremium: 1.4 });
+    expect(fees).not.toBeNull();
+
+    const unlisted = mapQqqSetToTqqq({
+      qqq, own, tqqqSpot: 50, tqqqDataCloseMs: at(DAY, 9, 45), builtAtMs: at(DAY, 9, 50), listedStrikes: [],
+    });
+    expect(unlisted.levels.find((level) => level.kind === "call-wall")?.entrySkip).toBe("no 0DTE contract");
+    const skipped = simulateDay({
+      sessionDate: DAY,
+      sets: [unlisted],
+      bars: { TQQQ: bars },
+      quotes: new Map(),
+      nowMs: bars[1].closeMs + 1,
+      mode: "paper",
+    });
+    expect(skipped.trades).toHaveLength(0);
+    expect(skipped.skips.map((skip) => skip.reason)).toContain("no 0DTE contract");
+    expect(skipped.events.some((event) => event.underlying === "TQQQ" && event.skipReason === "no 0DTE contract")).toBe(true);
+  });
+
+  it("buys one SPY put and keeps a totals row for each symbol", () => {
+    const put = levelOf({
+      source: "core", underlying: "SPY", set: 1, regime: "-", totalNetGex: -1, flip: 710,
+      spot: 700, dataCloseMs: at(DAY, 9, 0), sessionDate: DAY,
+    }, "put-wall", "below", 698, 698, 694, true, null);
+    const set: LevelSet = { ...emptySet(), underlying: "SPY", spot: 700, levels: [put], valid: true, dataCloseMs: put.dataCloseMs };
+    const bars = [bar(DAY, 10, 0, 699), bar(DAY, 10, 3, 697), bar(DAY, 10, 6, 693)];
+    const sim = simulateDay({
+      sessionDate: DAY,
+      sets: [set],
+      bars: { SPY: bars },
+      quotes: quoteBook(698, 694, [
+        [bars[1].closeMs, 1.2, 1.4, 0.4, 0.5],
+        [bars[2].closeMs, 2, 2.1, 0.1, 0.2],
+      ], "SPY", DAY, "put"),
+      nowMs: bars[2].closeMs + 1,
+      mode: "paper",
+    });
+    expect(sim.trades[0]).toMatchObject({
+      underlying: "SPY", structure: "single", kind: "put", longStrike: 698, exitReason: "target", shortBid: 0,
+    });
+    const book = emptyGammaBook();
+    book.mode = "paper";
+    const day = emptyGammaDay(DAY);
+    day.trades = sim.trades;
+    day.skips = sim.skips;
+    day.events = sim.events;
+    book.days = [day];
+    expect(paperTotals(book).map((row) => row.underlying)).toEqual(["SPX", "QQQ", "SPY", "TQQQ", "ALL"]);
+    expect(paperTotals(book).find((row) => row.underlying === "SPY")?.trades).toBe(1);
+    expect(paperTotals(book).find((row) => row.underlying === "TQQQ")?.trades).toBe(0);
+    const stored = {
+      version: 1,
+      mode: "paper",
+      days: [{
+        date: DAY,
+        bars: { SPX: [], QQQ: [] },
+        drawdownFlag: { SPX: false, QQQ: false, book: false },
+        trades: [],
+        sets: [],
+      }],
+    };
+    const parsed = parseGammaBook(JSON.stringify(stored));
+    expect(parsed?.days[0].bars.SPY).toEqual([]);
+    expect(parsed?.days[0].bars.TQQQ).toEqual([]);
+    expect(parsed?.days[0].drawdownFlag).toMatchObject({ SPY: false, TQQQ: false, SPX: false });
+    expect(parsed?.days[0].trades).toEqual([]);
+  });
+});
+
+function qqqSet(): LevelSet {
+  const set: LevelSet = {
+    ...emptySet(),
+    id: "qqq",
+    underlying: "QQQ",
+    spot: 600,
+    flip: 590,
+    regime: "+",
+    totalNetGex: 10,
+    callWall: 610,
+    putWall: 590,
+    callShelves: [614],
+    putShelves: [586],
+    valid: true,
+    levels: [],
+  };
+  set.levels = [
+    levelOf(set, "call-wall", "above", 610, 610, 614, true, null),
+    levelOf(set, "put-wall", "below", 590, 590, 586, true, null),
+  ];
+  return set;
+}
 
 describe("gamma 0DTE isolation", () => {
   it("runs before the pause gate, stays out of Telegram, and survives a thrown feed", async () => {
@@ -485,7 +677,7 @@ function emptySet(): LevelSet {
     id: "set", source: "core", set: 1, underlying: "SPX", sessionDate: DAY, builtAtMs: 0, dataCloseMs: 0,
     spot: 100, coverage: 100, usableContracts: 40, usableStrikes: 40, inBand: 40, totalNetGex: -1,
     flip: 110, regime: "-", callWall: null, putWall: 100, callShelves: [], putShelves: [90],
-    callControl: null, putControl: null, valid: true, rejectReason: null, late: false, levels: [],
+    callControl: null, putControl: null, valid: true, rejectReason: null, late: false, basis: "own", basisNote: null, levels: [],
   };
 }
 
@@ -493,7 +685,7 @@ function quoteBook(
   longStrike: number,
   shortStrike: number,
   rows: Array<[number, number, number, number, number]>,
-  underlying: "SPX" | "QQQ" = "SPX",
+  underlying: "SPX" | "QQQ" | "SPY" | "TQQQ" = "SPX",
   expiration = DAY,
   putCall: "call" | "put" = "put",
 ): Map<string, QuotePrint[]> {

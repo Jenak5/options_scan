@@ -14,9 +14,12 @@ import { formatGammaEntryAlert, formatGammaExitAlert } from "@/app/lib/gamma0dte
 
 /**
  * Gamma 0DTE breaks. Paper rules only. No orders.
- * A new entry is one long 0DTE call or put. Recorded debit spreads stay as stored.
- * Paper mode sends entry and exit text through the scanner's existing Telegram sender.
- * This file does not fetch and does not call Telegram.
+ * SPX, QQQ, and SPY each use their own same-day chain. TQQQ uses its own chain
+ * when that chain passes the same rules. When it does not, TQQQ levels are the
+ * QQQ walls scaled by the 3x daily move and labeled qqq-mapped. They are not
+ * TQQQ gamma. A new entry is one long 0DTE call or put. Recorded debit spreads
+ * stay as stored. Paper mode sends entry and exit text through the scanner's
+ * existing Telegram sender. This file does not fetch and does not call Telegram.
  *
  * The stored book ships in mode "off". An admin route flips it to "proof" or "paper".
  * Core levels use source "core". Later add-ons pass their own source and are scored here.
@@ -52,9 +55,22 @@ export const GAMMA_INITIAL_MODE: GammaMode = "off";
 
 /** Core 9:45 and 12:00 builds. The set number tells them apart. */
 export const GAMMA_SOURCE_CORE = "core";
+/** TQQQ levels taken from a valid QQQ set. Not TQQQ's own gamma. */
+export const GAMMA_SOURCE_QQQ_MAPPED = "qqq-mapped";
+/** TQQQ prospectus daily leverage used only when its own chain cannot make walls. */
+export const TQQQ_DAILY_LEVERAGE = 3;
+/**
+ * Listed TQQQ strikes are read out to this fraction of spot.
+ * A 3x map of a wall inside the 3% band can sit about 9% from the TQQQ spot.
+ * Own-chain walls still use GAMMA_STRIKE_BAND.
+ */
+export const TQQQ_LISTED_BAND = 0.12;
+
+export const GAMMA_UNDERLYINGS = ["SPX", "QQQ", "SPY", "TQQQ"] as const;
 
 export type GammaMode = "off" | "proof" | "paper";
-export type GammaUnderlying = "SPX" | "QQQ";
+export type GammaUnderlying = (typeof GAMMA_UNDERLYINGS)[number];
+export type GammaLevelBasis = "own" | "qqq-mapped";
 export type GammaSide = "above" | "below";
 export type GammaRegime = "+" | "-" | "unknown";
 export type GammaPhase = "idle" | "build-1" | "build-2" | "settle" | "peek";
@@ -113,6 +129,10 @@ export interface GammaLevel {
   spot: number;
   dataCloseMs: number;
   sessionDate: string;
+  /** Unscaled QQQ price is not stored. This is the 3x-scaled price before a listed strike is chosen. */
+  mappedPrice: number | null;
+  /** When set, a break is scored and the entry is skipped for this reason. */
+  entrySkip: string | null;
 }
 
 export interface LevelSet {
@@ -140,6 +160,10 @@ export interface LevelSet {
   valid: boolean;
   rejectReason: string | null;
   late: boolean;
+  /** own: this chain. qqq-mapped: QQQ walls scaled onto TQQQ. */
+  basis: GammaLevelBasis;
+  /** Plain label for a mapped set. Null on an own-chain set. */
+  basisNote: string | null;
   levels: GammaLevel[];
 }
 
@@ -229,9 +253,17 @@ export interface GammaDay {
   trades: GammaTrade[];
   skips: GammaSkip[];
   events: LevelEvent[];
-  bars: Record<GammaUnderlying | "TQQQ", PriceBar[]>;
+  bars: Record<GammaUnderlying, PriceBar[]>;
   settled: boolean;
-  drawdownFlag: { SPX: boolean; QQQ: boolean; book: boolean };
+  drawdownFlag: GammaDrawdownFlag;
+}
+
+export interface GammaDrawdownFlag {
+  SPX: boolean;
+  QQQ: boolean;
+  SPY: boolean;
+  TQQQ: boolean;
+  book: boolean;
 }
 
 export interface GammaAlertMark {
@@ -333,10 +365,22 @@ export function emptyGammaDay(date: string): GammaDay {
     trades: [],
     skips: [],
     events: [],
-    bars: { SPX: [], QQQ: [], TQQQ: [] },
+    bars: emptyGammaBars(),
     settled: false,
-    drawdownFlag: { SPX: false, QQQ: false, book: false },
+    drawdownFlag: emptyDrawdownFlag(),
   };
+}
+
+export function emptyGammaBars(): Record<GammaUnderlying, PriceBar[]> {
+  return { SPX: [], QQQ: [], SPY: [], TQQQ: [] };
+}
+
+export function emptyDrawdownFlag(): GammaDrawdownFlag {
+  return { SPX: false, QQQ: false, SPY: false, TQQQ: false, book: false };
+}
+
+export function isGammaUnderlying(value: unknown): value is GammaUnderlying {
+  return value === "SPX" || value === "QQQ" || value === "SPY" || value === "TQQQ";
 }
 
 export function nyClock(ms: number): { date: string; minutes: number; weekday: string } | null {
@@ -370,7 +414,8 @@ export function nyWallTimeMs(ymd: string, hour: number, minute: number): number 
 
 export function keepBookRoot(underlying: GammaUnderlying, root: string): boolean {
   const name = root.trim().toUpperCase();
-  return underlying === "SPX" ? name === "SPXW" : name === "QQQ";
+  if (underlying === "SPX") return name === "SPXW";
+  return name === underlying;
 }
 
 export function occRoot(symbol: string): string | null {
@@ -614,7 +659,7 @@ export function buildLevelSet(input: {
   dataCloseMs: number;
   contracts: readonly GammaContract[];
 }): LevelSet {
-  const spacing = input.underlying === "SPX" ? 10 : 2;
+  const spacing = wallSpacing(input.underlying);
   const clock = nyClock(input.builtAtMs);
   const late = clock != null && (input.set === 1 ? clock.minutes > BUILD1_LATE : clock.minutes > BUILD2_LATE);
   const base = blankSet(input, late);
@@ -718,8 +763,15 @@ function blankSet(input: {
     valid: false,
     rejectReason: "spot unavailable",
     late,
+    basis: "own",
+    basisNote: null,
     levels: [],
   };
+}
+
+/** SPX shelves stay 10 points apart. SPY uses QQQ's 2 points. A $1 strike grid then skips the adjacent strike. */
+export function wallSpacing(underlying: GammaUnderlying): number {
+  return underlying === "SPX" ? 10 : 2;
 }
 
 function levelsFrom(set: LevelSet, callNext: number | null, putNext: number | null): GammaLevel[] {
@@ -770,7 +822,177 @@ export function levelOf(
     spot: set.spot,
     dataCloseMs: set.dataCloseMs,
     sessionDate: set.sessionDate,
+    mappedPrice: null,
+    entrySkip: null,
   };
+}
+
+/**
+ * Scale a QQQ price onto TQQQ by the daily leverage.
+ * A QQQ wall 1% above the QQQ spot becomes a TQQQ price 3% above the TQQQ spot.
+ */
+export function mapQqqPrice(qqqSpot: number, qqqPrice: number, tqqqSpot: number): number | null {
+  if (!(qqqSpot > 0) || !(tqqqSpot > 0) || !Number.isFinite(qqqPrice)) return null;
+  const mapped = tqqqSpot * (1 + TQQQ_DAILY_LEVERAGE * (qqqPrice / qqqSpot - 1));
+  return Number.isFinite(mapped) ? mapped : null;
+}
+
+/**
+ * Nearest listed strike on the break side of spot.
+ * Null when none is within half the listed strike step of `price`.
+ */
+export function snapListedStrike(
+  price: number,
+  spot: number,
+  side: GammaSide,
+  listed: readonly number[],
+): number | null {
+  if (!(price > 0) || !(spot > 0)) return null;
+  const unique = Array.from(new Set(listed.filter((strike) => Number.isFinite(strike)))).sort((a, b) => a - b);
+  if (unique.length === 0) return null;
+  let step = Number.POSITIVE_INFINITY;
+  for (let i = 1; i < unique.length; i++) {
+    const gap = unique[i] - unique[i - 1];
+    if (gap > 1e-9 && gap < step) step = gap;
+  }
+  if (!Number.isFinite(step)) return null;
+  const sideStrikes = unique.filter((strike) => side === "above" ? strike > spot : strike < spot);
+  if (sideStrikes.length === 0) return null;
+  let best = sideStrikes[0];
+  let bestDist = Math.abs(sideStrikes[0] - price);
+  for (let i = 1; i < sideStrikes.length; i++) {
+    const strike = sideStrikes[i];
+    const dist = Math.abs(strike - price);
+    const closer = dist < bestDist - 1e-9;
+    const tie = Math.abs(dist - bestDist) <= 1e-9 && (side === "above" ? strike < best : strike > best);
+    if (closer || tie) {
+      best = strike;
+      bestDist = dist;
+    }
+  }
+  if (bestDist > step / 2 + 1e-9) return null;
+  return best;
+}
+
+/**
+ * TQQQ level set from a valid QQQ set. Dollar gamma is not copied.
+ * The wall strike is a listed TQQQ strike when one sits within half a strike
+ * of the scaled price. Otherwise the scaled price is the level and a break
+ * is skipped because there is no same-day contract there.
+ */
+export function mapQqqSetToTqqq(input: {
+  qqq: LevelSet;
+  own: LevelSet;
+  tqqqSpot: number;
+  tqqqDataCloseMs: number;
+  builtAtMs: number;
+  listedStrikes: readonly number[];
+}): LevelSet {
+  const qqq = input.qqq;
+  const spot = input.tqqqSpot;
+  const map = (price: number | null) => price == null ? null : mapQqqPrice(qqq.spot, price, spot);
+  const callMapped = map(qqq.callWall);
+  const putMapped = map(qqq.putWall);
+  const callSnap = callMapped == null ? null : snapListedStrike(callMapped, spot, "above", input.listedStrikes);
+  const putSnap = putMapped == null ? null : snapListedStrike(putMapped, spot, "below", input.listedStrikes);
+  const callWall = callSnap ?? callMapped;
+  const putWall = putSnap ?? putMapped;
+  const callNext = map(wallNext(qqq, "call-wall"));
+  const putNext = map(wallNext(qqq, "put-wall"));
+  const callShelf = callWall != null && callNext != null && callNext > callWall + 1e-9 ? callNext : null;
+  const putShelf = putWall != null && putNext != null && putNext < putWall - 1e-9 ? putNext : null;
+  const flip = map(qqq.flip);
+  const totalNetGex = flip != null ? null : gammaSign(qqq.totalNetGex);
+  const usable = qqq.valid && spot > 0 && callWall != null && putWall != null;
+  const set: LevelSet = {
+    id: `${qqq.sessionDate}|${GAMMA_SOURCE_QQQ_MAPPED}|TQQQ|${qqq.set}`,
+    source: GAMMA_SOURCE_QQQ_MAPPED,
+    set: qqq.set,
+    underlying: "TQQQ",
+    sessionDate: qqq.sessionDate,
+    builtAtMs: input.builtAtMs,
+    dataCloseMs: input.tqqqDataCloseMs,
+    spot,
+    coverage: input.own.coverage,
+    usableContracts: input.own.usableContracts,
+    usableStrikes: input.own.usableStrikes,
+    inBand: input.own.inBand,
+    totalNetGex,
+    flip,
+    regime: regimeFor(spot, flip, totalNetGex),
+    callWall,
+    putWall,
+    callShelves: qqq.callShelves.map((strike) => map(strike)).filter((strike): strike is number => strike != null && callWall != null && strike > callWall + 1e-9),
+    putShelves: qqq.putShelves.map((strike) => map(strike)).filter((strike): strike is number => strike != null && putWall != null && strike < putWall - 1e-9),
+    callControl: map(qqq.callControl),
+    putControl: map(qqq.putControl),
+    valid: usable,
+    rejectReason: usable ? null : (input.own.rejectReason ?? "no wall"),
+    late: qqq.late,
+    basis: "qqq-mapped",
+    basisNote: tqqqBasisNote(qqq, input.own, callSnap == null || putSnap == null),
+    levels: [],
+  };
+  if (!usable) return set;
+  set.levels = mappedWalls(set, callMapped, putMapped, callSnap, putSnap, callShelf, putShelf);
+  return set;
+}
+
+function wallNext(set: LevelSet, kind: "call-wall" | "put-wall"): number | null {
+  const level = set.levels.find((row) => row.kind === kind);
+  return level?.nextShelf ?? null;
+}
+
+function gammaSign(value: number | null): number | null {
+  if (value == null || !Number.isFinite(value) || value === 0) return null;
+  return value > 0 ? 1 : -1;
+}
+
+function tqqqBasisNote(qqq: LevelSet, own: LevelSet, missingContract: boolean): string {
+  const reason = own.rejectReason ?? "not used";
+  const band = `${GAMMA_STRIKE_BAND * 100}%`;
+  const contract = missingContract
+    ? " No listed same-day strike is within half a strike of a scaled wall, so that break is skipped."
+    : " A wall strike is the nearest listed same-day strike on that side of spot, within half a strike of the scaled price.";
+  const regime = qqq.flip != null
+    ? " The flip is the QQQ flip scaled the same way."
+    : " QQQ had no flip, so the regime keeps the sign of QQQ net gamma and not the dollar amount.";
+  return `TQQQ's own same-day chain did not pass the book's rules (${reason}, ${own.usableStrikes} strikes inside ${band} of spot). These levels scale the QQQ walls and shelves by ${TQQQ_DAILY_LEVERAGE} times the percent move from the QQQ spot onto the TQQQ spot. They are not TQQQ gamma.${contract}${regime}`;
+}
+
+function mappedWalls(
+  set: LevelSet,
+  callMapped: number | null,
+  putMapped: number | null,
+  callSnap: number | null,
+  putSnap: number | null,
+  callShelf: number | null,
+  putShelf: number | null,
+): GammaLevel[] {
+  const out: GammaLevel[] = [];
+  const push = (
+    kind: string,
+    side: GammaSide,
+    strike: number | null,
+    mapped: number | null,
+    next: number | null,
+    tradable: boolean,
+    entrySkip: string | null,
+  ) => {
+    if (strike == null) return;
+    const level = levelOf(set, kind, side, strike, strike, next, tradable, null);
+    level.mappedPrice = mapped;
+    level.entrySkip = tradable ? entrySkip : null;
+    out.push(level);
+  };
+  push("call-wall", "above", set.callWall, callMapped, callShelf, callShelf != null, callSnap == null ? "no 0DTE contract" : null);
+  push("put-wall", "below", set.putWall, putMapped, putShelf, putShelf != null, putSnap == null ? "no 0DTE contract" : null);
+  for (let i = 0; i < set.callShelves.length; i++) push("call-shelf", "above", set.callShelves[i], set.callShelves[i], null, false, null);
+  for (let i = 0; i < set.putShelves.length; i++) push("put-shelf", "below", set.putShelves[i], set.putShelves[i], null, false, null);
+  push("flip", set.flip != null && set.flip >= set.spot ? "above" : "below", set.flip, set.flip, null, false, null);
+  push("call-control", "above", set.callControl, set.callControl, null, false, null);
+  push("put-control", "below", set.putControl, set.putControl, null, false, null);
+  return out;
 }
 
 export function onOriginalSide(level: Pick<GammaLevel, "side" | "zoneLow" | "zoneHigh">, close: number): boolean {
@@ -950,7 +1172,7 @@ export function simulateDay(input: {
   sessionDate: string;
   sets: readonly LevelSet[];
   externalLevels?: readonly GammaLevel[];
-  bars: { SPX: readonly PriceBar[]; QQQ: readonly PriceBar[]; TQQQ?: readonly PriceBar[] };
+  bars: Partial<Record<GammaUnderlying, readonly PriceBar[]>>;
   quotes: ReadonlyMap<string, readonly QuotePrint[]>;
   nowMs: number;
   mode: GammaMode;
@@ -968,14 +1190,14 @@ export function simulateDay(input: {
   const events: LevelEvent[] = [];
   for (let i = 0; i < levels.length; i++) {
     const level = levels[i];
-    const bars = (level.underlying === "SPX" ? input.bars.SPX : input.bars.QQQ).filter((bar) => bar.closeMs <= input.nowMs);
+    const bars = (input.bars[level.underlying] ?? []).filter((bar) => bar.closeMs <= input.nowMs);
     const scored = scoreLevel(level, bars, tags, level.underlying === "QQQ" ? input.bars.TQQQ ?? null : null);
     for (let j = 0; j < scored.length; j++) events.push(scored[j]);
   }
   const trades: GammaTrade[] = [];
   const skips: GammaSkip[] = [];
-  for (const underlying of ["SPX", "QQQ"] as const) {
-    runUnderlying(input, underlying, trades, skips);
+  for (let i = 0; i < GAMMA_UNDERLYINGS.length; i++) {
+    runUnderlying(input, GAMMA_UNDERLYINGS[i], trades, skips);
   }
   for (let i = 0; i < skips.length; i++) {
     const skip = skips[i];
@@ -995,7 +1217,7 @@ function runUnderlying(
   trades: GammaTrade[],
   skips: GammaSkip[],
 ): void {
-  const bars = (underlying === "SPX" ? input.bars.SPX : input.bars.QQQ)
+  const bars = (input.bars[underlying] ?? [])
     .filter((bar) => bar.closeMs <= input.nowMs && nyClock(bar.closeMs)?.date === input.sessionDate)
     .slice()
     .sort((a, b) => a.closeMs - b.closeMs);
@@ -1141,6 +1363,7 @@ function tradeBlock(
   if (!active || !active.valid) return "invalid set";
   if (block === "outside session") return null;
   if (block) return block;
+  if (level.entrySkip) return level.entrySkip;
   const clock = nyClock(level.dataCloseMs);
   if (clock && clock.minutes >= NOON && active.set !== 2) return "no afternoon set";
   if (level.nextShelf == null) return "no shelf";
@@ -1410,21 +1633,22 @@ function feeFor(trade: GammaTrade, longBid: number, sessionDate: string) {
   });
 }
 
+/** SPX is the index schedule. QQQ, SPY, and TQQQ are the equity schedule. */
 export function productFor(underlying: GammaUnderlying): FeeProduct {
   return underlying === "SPX" ? "index" : "equity";
 }
 
-function drawdownFlags(trades: readonly GammaTrade[], input: Parameters<typeof simulateDay>[0]): GammaDay["drawdownFlag"] {
+function drawdownFlags(trades: readonly GammaTrade[], input: Parameters<typeof simulateDay>[0]): GammaDrawdownFlag {
   const paper = trades.filter((trade) => trade.mode === "paper");
-  const book = curveDrawdown(paper.map((trade) => trade.pnl ?? 0));
-  const spx = curveDrawdown(paper.filter((trade) => trade.underlying === "SPX").map((trade) => trade.pnl ?? 0));
-  const qqq = curveDrawdown(paper.filter((trade) => trade.underlying === "QQQ").map((trade) => trade.pnl ?? 0));
+  const flag = emptyDrawdownFlag();
+  flag.book = curveDrawdown(paper.map((trade) => trade.pnl ?? 0)) > GAMMA_DRAWDOWN_FLAG;
+  for (let i = 0; i < GAMMA_UNDERLYINGS.length; i++) {
+    const name = GAMMA_UNDERLYINGS[i];
+    const loss = curveDrawdown(paper.filter((trade) => trade.underlying === name).map((trade) => trade.pnl ?? 0));
+    flag[name] = loss > GAMMA_DRAWDOWN_FLAG;
+  }
   void input;
-  return {
-    SPX: spx > GAMMA_DRAWDOWN_FLAG,
-    QQQ: qqq > GAMMA_DRAWDOWN_FLAG,
-    book: book > GAMMA_DRAWDOWN_FLAG,
-  };
+  return flag;
 }
 
 function curveDrawdown(pnls: readonly number[]): number {
@@ -1455,9 +1679,11 @@ export function phaseAt(now: Date, day: GammaDay | null, manual: boolean): Gamma
 
 function missingValid(day: GammaDay | null, set: 1 | 2): boolean {
   if (!day) return true;
-  const spx = day.sets.some((row) => row.set === set && row.underlying === "SPX" && row.valid);
-  const qqq = day.sets.some((row) => row.set === set && row.underlying === "QQQ" && row.valid);
-  return !spx || !qqq;
+  for (let i = 0; i < GAMMA_UNDERLYINGS.length; i++) {
+    const name = GAMMA_UNDERLYINGS[i];
+    if (!day.sets.some((row) => row.set === set && row.underlying === name && row.valid)) return true;
+  }
+  return false;
 }
 
 export function needsCatchup(yesterday: GammaDay | null, today: string): boolean {
@@ -1534,7 +1760,7 @@ export function paperTotals(book: GammaBook): GammaTotals[] {
   const allTrades = paperDays.flatMap((day) => day.trades).filter((trade) => trade.mode === "paper" && trade.pnl != null);
   const allSkips = paperDays.flatMap((day) => day.skips);
   const allEvents = paperDays.flatMap((day) => day.events).filter((event) => event.confirmedBreak);
-  const names: Array<GammaUnderlying | "ALL"> = ["SPX", "QQQ", "ALL"];
+  const names: Array<GammaUnderlying | "ALL"> = [...GAMMA_UNDERLYINGS, "ALL"];
   return names.map((name) => {
     const trades = name === "ALL" ? allTrades : allTrades.filter((trade) => trade.underlying === name);
     const skips = name === "ALL" ? allSkips : allSkips.filter((skip) => skip.underlying === name);
@@ -1602,7 +1828,7 @@ export interface GammaPublicView {
   events: LevelEvent[];
   totals: GammaTotals[];
   drawdownFlag: GammaDay["drawdownFlag"] | null;
-  sets: Array<Pick<LevelSet, "source" | "set" | "underlying" | "valid" | "rejectReason" | "coverage" | "regime" | "callWall" | "putWall" | "flip" | "late" | "spot">>;
+  sets: Array<Pick<LevelSet, "source" | "set" | "underlying" | "valid" | "rejectReason" | "coverage" | "regime" | "callWall" | "putWall" | "flip" | "late" | "spot" | "basis" | "basisNote">>;
   note: string;
   scheduleFetched: string;
   alertEvents: GammaAlertEvent[];
@@ -1654,8 +1880,10 @@ export function gammaPublicView(book: GammaBook, now: Date = new Date()): GammaP
       flip: set.flip,
       late: set.late,
       spot: set.spot,
+      basis: set.basis,
+      basisNote: set.basisNote,
     })),
-    note: "Paper only. No order is placed. A new entry buys one same-day call or put. In paper mode that entry and its exit send one Telegram message. Totals are this book only.",
+    note: "Paper only. No order is placed. A new entry buys one same-day call or put. SPX, QQQ, and SPY use their own same-day gamma. TQQQ uses its own chain when that chain passes the same rules, and otherwise uses QQQ levels scaled by the 3x daily move, labeled qqq-mapped. In paper mode that entry and its exit send one Telegram message. Totals are this book only.",
     scheduleFetched: GAMMA_FEES.scheduleFetched,
     alertEvents: book.alertEvents.slice(-20),
     fees: feeCard(),
@@ -1696,7 +1924,7 @@ export function rebuildDay(
   return applySimulation(day, simulateDay(input), bars, settled);
 }
 
-export function barsForSession(day: GammaDay | null): { date: string | null; bars: { SPX: PriceBar[]; QQQ: PriceBar[] }; levelsBySource: Record<string, GammaLevel[]> } {
+export function barsForSession(day: GammaDay | null): { date: string | null; bars: Record<GammaUnderlying, PriceBar[]>; levelsBySource: Record<string, GammaLevel[]> } {
   const levels = day ? day.sets.flatMap((set) => set.levels).concat(day.externalLevels) : [];
   const levelsBySource: Record<string, GammaLevel[]> = {};
   for (let i = 0; i < levels.length; i++) {
@@ -1706,7 +1934,7 @@ export function barsForSession(day: GammaDay | null): { date: string | null; bar
   }
   return {
     date: day?.date ?? null,
-    bars: { SPX: day?.bars.SPX ?? [], QQQ: day?.bars.QQQ ?? [] },
+    bars: { SPX: day?.bars.SPX ?? [], QQQ: day?.bars.QQQ ?? [], SPY: day?.bars.SPY ?? [], TQQQ: day?.bars.TQQQ ?? [] },
     levelsBySource,
   };
 }
@@ -1777,18 +2005,21 @@ function parseDay(value: unknown): GammaDay | null {
   day.drawdownFlag = {
     SPX: flag?.SPX === true,
     QQQ: flag?.QQQ === true,
+    SPY: flag?.SPY === true,
+    TQQQ: flag?.TQQQ === true,
     book: flag?.book === true,
   };
   return day;
 }
 
 function parseBars(value: unknown): GammaDay["bars"] {
-  const empty = { SPX: [] as PriceBar[], QQQ: [] as PriceBar[], TQQQ: [] as PriceBar[] };
+  const empty = emptyGammaBars();
   if (!value || typeof value !== "object") return empty;
   const row = value as Record<string, unknown>;
   return {
     SPX: parseBarList(row.SPX),
     QQQ: parseBarList(row.QQQ),
+    SPY: parseBarList(row.SPY),
     TQQQ: parseBarList(row.TQQQ),
   };
 }
@@ -1815,7 +2046,7 @@ function parseSet(value: unknown): LevelSet | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
   if (row.set !== 1 && row.set !== 2) return null;
-  if (row.underlying !== "SPX" && row.underlying !== "QQQ") return null;
+  if (!isGammaUnderlying(row.underlying)) return null;
   if (typeof row.source !== "string" || typeof row.sessionDate !== "string") return null;
   const set: LevelSet = {
     id: typeof row.id === "string" ? row.id : `${row.sessionDate}|${row.source}|${row.underlying}`,
@@ -1842,6 +2073,8 @@ function parseSet(value: unknown): LevelSet | null {
     valid: row.valid === true,
     rejectReason: typeof row.rejectReason === "string" ? row.rejectReason : null,
     late: row.late === true,
+    basis: row.basis === "qqq-mapped" ? "qqq-mapped" : "own",
+    basisNote: typeof row.basisNote === "string" ? row.basisNote : null,
     levels: Array.isArray(row.levels) ? row.levels.map(parseLevel).filter((level): level is GammaLevel => level != null) : [],
   };
   return set;
@@ -1851,7 +2084,7 @@ function parseLevel(value: unknown): GammaLevel | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
   if (typeof row.source !== "string" || typeof row.kind !== "string") return null;
-  if (row.underlying !== "SPX" && row.underlying !== "QQQ") return null;
+  if (!isGammaUnderlying(row.underlying)) return null;
   if (row.side !== "above" && row.side !== "below") return null;
   const strike = num(row.strike);
   const zoneLow = num(row.zoneLow);
@@ -1876,6 +2109,8 @@ function parseLevel(value: unknown): GammaLevel | null {
     spot: num(row.spot) ?? 0,
     dataCloseMs: num(row.dataCloseMs) ?? 0,
     sessionDate: typeof row.sessionDate === "string" ? row.sessionDate : "",
+    mappedPrice: num(row.mappedPrice),
+    entrySkip: typeof row.entrySkip === "string" ? row.entrySkip : null,
   };
 }
 
@@ -1883,7 +2118,7 @@ function parseTrade(value: unknown): GammaTrade | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
   if (typeof row.id !== "string") return null;
-  if (row.underlying !== "SPX" && row.underlying !== "QQQ") return null;
+  if (!isGammaUnderlying(row.underlying)) return null;
   if (row.kind !== "call" && row.kind !== "put") return null;
   if (!isGammaMode(row.mode)) return null;
   const contracts = num(row.contracts);
@@ -1921,7 +2156,7 @@ function parseTrade(value: unknown): GammaTrade | null {
 function parseSkip(value: unknown): GammaSkip | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
-  if (row.underlying !== "SPX" && row.underlying !== "QQQ") return null;
+  if (!isGammaUnderlying(row.underlying)) return null;
   if (typeof row.reason !== "string") return null;
   return {
     sessionDate: typeof row.sessionDate === "string" ? row.sessionDate : "",
@@ -1937,7 +2172,7 @@ function parseSkip(value: unknown): GammaSkip | null {
 function parseEvent(value: unknown): LevelEvent | null {
   if (!value || typeof value !== "object") return null;
   const row = value as LevelEvent;
-  if (row.underlying !== "SPX" && row.underlying !== "QQQ") return null;
+  if (!isGammaUnderlying(row.underlying)) return null;
   if (typeof row.source !== "string" || typeof row.kind !== "string") return null;
   return row;
 }
