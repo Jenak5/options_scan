@@ -83,6 +83,35 @@ interface View {
   totals: Totals[];
   sets: SetRow[];
   note: string;
+  replays?: ReplayView;
+}
+
+interface ReplayTrade {
+  underlying: string;
+  kind: string;
+  strike: number;
+  expiration: string;
+  contracts: number;
+  entryAt: string | null;
+  entryDebit: number;
+  exitAt: string | null;
+  exitCredit: number | null;
+  exitReason: string | null;
+  fees: number | null;
+  pnl: number | null;
+}
+
+interface ReplayView {
+  label: string;
+  note: string;
+  totals: Array<{ underlying: string; trades: number; wins: number; pnl: number }>;
+  days: Array<{
+    date: string;
+    weekday: string;
+    sets: Array<{ underlying: string; set: number; basis: string; spot: number; callWall: number; putWall: number; note: string | null }>;
+    trades: ReplayTrade[];
+    skips: Array<{ underlying: string; strike: number; reason: string; at: string | null }>;
+  }>;
 }
 
 export function Gamma0dtePanel() {
@@ -193,6 +222,41 @@ function Body({ view }: { view: View }) {
           </li>
         ))}
       </ul>
+      {view.replays ? <Replays replays={view.replays} /> : null}
+    </div>
+  );
+}
+
+function Replays({ replays }: { replays: ReplayView }) {
+  return (
+    <div style={{ borderTop: "1px solid rgba(148,163,184,0.3)", paddingTop: 10 }}>
+      <h3 style={{ margin: "0 0 4px", fontSize: 15 }}>Replays: SPY and TQQQ, Dec 8 to Dec 10 ({replays.label})</h3>
+      <p style={{ margin: "0 0 8px", color: "#fbbf24", fontSize: 13 }}>{replays.note}</p>
+      <ul style={{ margin: "0 0 8px", paddingLeft: 18, fontSize: 14 }}>
+        {replays.totals.map((row) => (
+          <li key={row.underlying}>
+            {row.underlying} replay: {row.trades} trades, {row.wins} wins, P&L ${row.pnl.toFixed(2)}
+          </li>
+        ))}
+      </ul>
+      {replays.days.map((day) => (
+        <div key={day.date} style={{ marginBottom: 8, fontSize: 14 }}>
+          <div style={{ color: "#67e8f9" }}>{day.weekday} {day.date}</div>
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {day.sets.map((set) => (
+              <li key={`${set.underlying}-${set.set}`} style={{ color: "#94a3b8" }}>
+                {set.underlying} set {set.set}{set.basis === "qqq-mapped" ? " qqq-mapped" : ""} spot {set.spot} walls {set.callWall} / {set.putWall}{set.note ? ` (${set.note})` : ""}
+              </li>
+            ))}
+            {day.trades.length === 0 ? <li>No replay trades.</li> : day.trades.map((trade) => (
+              <li key={`${trade.underlying}-${trade.kind}-${trade.strike}-${trade.entryAt}`}>
+                {replays.label} {trade.underlying} {trade.kind} {trade.strike} exp {trade.expiration} × {trade.contracts} in {trade.entryAt} CT at {trade.entryDebit.toFixed(2)}, out {trade.exitAt} CT at {trade.exitCredit?.toFixed(2) ?? "—"} ({trade.exitReason}), fees {trade.fees?.toFixed(2) ?? "—"}, P&L ${trade.pnl?.toFixed(2) ?? "—"}
+              </li>
+            ))}
+            {day.skips.length > 0 ? <li style={{ color: "#94a3b8" }}>Skips: {day.skips.map((skip) => `${skip.underlying} ${skip.strike} ${skip.reason} ${skip.at} CT`).join("; ")}</li> : null}
+          </ul>
+        </div>
+      ))}
     </div>
   );
 }

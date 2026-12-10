@@ -11,6 +11,7 @@ import {
   type FeeProduct,
 } from "@/app/lib/gamma0dteFees";
 import { formatGammaEntryAlert, formatGammaExitAlert } from "@/app/lib/gamma0dteAlert";
+import { gammaReplayView, type GammaReplayView } from "@/app/lib/gamma0dteReplay";
 
 /**
  * Gamma 0DTE breaks. Paper rules only. No orders.
@@ -1832,6 +1833,8 @@ export interface GammaPublicView {
   note: string;
   scheduleFetched: string;
   alertEvents: GammaAlertEvent[];
+  /** Backfilled replays. Kept apart from the paper book and its totals. */
+  replays: GammaReplayView;
   fees: {
     spxRoundTrip: number;
     qqqRoundTrip: number;
@@ -1886,6 +1889,7 @@ export function gammaPublicView(book: GammaBook, now: Date = new Date()): GammaP
     note: "Paper only. No order is placed. A new entry buys one same-day call or put. SPX, QQQ, and SPY use their own same-day gamma. TQQQ uses its own chain when that chain passes the same rules, and otherwise uses QQQ levels scaled by the 3x daily move, labeled qqq-mapped. In paper mode that entry and its exit send one Telegram message. Totals are this book only.",
     scheduleFetched: GAMMA_FEES.scheduleFetched,
     alertEvents: book.alertEvents.slice(-20),
+    replays: gammaReplayView(),
     fees: feeCard(),
   };
 }
