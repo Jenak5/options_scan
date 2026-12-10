@@ -187,7 +187,7 @@ describe("recorded spread stays a spread", () => {
       dataCloseMs: level.dataCloseMs, spot: 100, coverage: 100, usableContracts: 40, usableStrikes: 40,
       inBand: 40, totalNetGex: -1, flip: 110, regime: "-", callWall: null, putWall: 100,
       callShelves: [], putShelves: [90], callControl: null, putControl: null, valid: true,
-      rejectReason: null, late: false, levels,
+      rejectReason: null, late: false, basis: "own", basisNote: null, levels,
     };
   }
 
@@ -262,7 +262,7 @@ describe("gamma telegram run", () => {
       dataCloseMs: at(DAY, 9, 0), spot: 100, coverage: 100, usableContracts: 40, usableStrikes: 40,
       inBand: 40, totalNetGex: -1, flip: 110, regime: "-", callWall: null, putWall: 100,
       callShelves: [], putShelves: [90], callControl: null, putControl: null, valid: true,
-      rejectReason: null, late: false, levels,
+      rejectReason: null, late: false, basis: "own", basisNote: null, levels,
     };
   }
 
@@ -293,7 +293,7 @@ describe("gamma telegram run", () => {
         budgetDeadline: now.getTime() + 600_000,
         deps: {
           nowMs: () => now.getTime(),
-          loadBars: async (symbol: "SPX" | "QQQ" | "TQQQ") => symbol === "SPX" ? bars : [],
+          loadBars: async (symbol: "SPX" | "QQQ" | "SPY" | "TQQQ") => symbol === "SPX" ? bars : [],
           loadQuotes: async () => quotes,
           loadChain: async () => [],
           send,
@@ -351,7 +351,75 @@ describe("gamma telegram run", () => {
     expect(stored?.days[0].trades.some((row) => row.id === "qqq-651-655" && row.pnl === -265.94)).toBe(true);
     expect(stored?.alertEvents.some((event) => event.result === "failed")).toBe(true);
   });
+
+  it("stores a SPY chain and a labeled TQQQ map without adding a spread", async () => {
+    const book = emptyGammaBook();
+    book.mode = "paper";
+    await updateGammaBook(() => JSON.stringify(book));
+    const now = new Date(at(DAY, 9, 50));
+    const ran = await runGamma0dte(now, {
+      budgetDeadline: now.getTime() + 600_000,
+      deps: {
+        nowMs: () => now.getTime(),
+        loadBars: async (symbol) => {
+          const spot = symbol === "SPX" ? 7000 : symbol === "QQQ" ? 600 : symbol === "SPY" ? 700 : 50;
+          return [bar(9, 45, spot), bar(9, 48, spot)];
+        },
+        loadChain: async (underlying) => {
+          if (underlying === "SPX") return gexChain("SPXW", 7000, 5);
+          if (underlying === "QQQ") return gexChain("QQQ", 600, 1);
+          if (underlying === "SPY") return gexChain("SPY", 700, 1);
+          return tqqqChain();
+        },
+        loadQuotes: async () => new Map(),
+        send: async () => true,
+      },
+    });
+    expect(ran.saved).toBe(true);
+    expect(ran.log).not.toContain("telegram");
+    const stored = parseGammaBook(await readGammaBookText());
+    const sets = stored?.days[0].sets ?? [];
+    const spy = sets.find((set) => set.underlying === "SPY" && set.set === 1);
+    expect(spy).toMatchObject({ valid: true, source: "core", basis: "own" });
+    const tqqq = sets.find((set) => set.underlying === "TQQQ" && set.set === 1);
+    expect(tqqq).toMatchObject({ valid: true, source: "qqq-mapped", basis: "qqq-mapped" });
+    expect(tqqq?.basisNote).toMatch(/not TQQQ gamma/);
+    expect(tqqq?.basisNote).toMatch(/few strikes/);
+    expect(stored?.days[0].trades.every((trade) => trade.structure === "single")).toBe(true);
+    expect(stored?.days[0].trades.some((trade) => trade.longStrike === 651 && trade.shortStrike === 655)).toBe(false);
+    expect(stored?.days[0].trades.some((trade) => trade.longStrike === 645 && trade.shortStrike === 641)).toBe(false);
+  });
 });
+
+function gexChain(root: string, spot: number, step: number) {
+  const rows = [];
+  for (let i = 1; i <= 24; i++) {
+    rows.push(gexContract(root, spot + i * step, "call", 10 + (i === 8 ? 400 : i), spot));
+    rows.push(gexContract(root, spot - i * step, "put", -(10 + (i === 8 ? 400 : i)), spot));
+  }
+  return rows;
+}
+
+function tqqqChain() {
+  const rows = [];
+  for (let i = 1; i <= 4; i++) {
+    rows.push(gexContract("TQQQ", 50 + i * 0.5, "call", 10, 50));
+    rows.push(gexContract("TQQQ", 50 - i * 0.5, "put", -10, 50));
+  }
+  for (let strike = 40; strike <= 60; strike += 0.5) {
+    if (Math.abs(strike / 50 - 1) <= 0.03) continue;
+    rows.push(gexContract("TQQQ", strike, "call", 5, 50));
+    rows.push(gexContract("TQQQ", strike, "put", -5, 50));
+  }
+  return rows;
+}
+
+function gexContract(root: string, strike: number, putCall: "call" | "put", gex: number, spot: number) {
+  const sign = putCall === "call" ? 1 : -1;
+  const openInterest = 10;
+  const gamma = gex / (sign * openInterest * 100 * spot * spot * 0.01);
+  return { root, expiration: DAY, strike, putCall, gamma, iv: 0.2, openInterest };
+}
 
 describe("Got it ack path", () => {
   it("leaves the webhook, the setup route, and the button sender untouched", () => {

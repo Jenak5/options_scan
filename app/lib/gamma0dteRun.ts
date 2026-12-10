@@ -9,15 +9,19 @@ import {
   GAMMA_ALERT_EVENT_CAP,
   GAMMA_SOURCE_CORE,
   GAMMA_STRIKE_BAND,
+  GAMMA_UNDERLYINGS,
+  TQQQ_LISTED_BAND,
   applySimulation,
   barsFromCandles,
   buildLevelSet,
   capBook,
+  emptyGammaBars,
   emptyGammaBook,
   emptyGammaDay,
   gammaPublicView,
   keepBookRoot,
   legKey,
+  mapQqqSetToTqqq,
   needsCatchup,
   nyClock,
   nyWallTimeMs,
@@ -41,7 +45,7 @@ import {
 
 /**
  * I/O for the Gamma 0DTE paper book.
- * Tastytrade only. A failure here is logged and swallowed by the caller.
+ * Tastytrade only, for SPX, QQQ, SPY, and TQQQ. A failure here is logged and swallowed by the caller.
  * No Schwab call and no order. Paper entries and exits use sendTelegramAlert.
  */
 
@@ -53,7 +57,7 @@ export interface GammaRunResult {
 }
 
 export interface GammaRunDeps {
-  loadBars?: (symbol: "SPX" | "QQQ" | "TQQQ", sessionDate: string) => Promise<PriceBar[]>;
+  loadBars?: (symbol: GammaUnderlying, sessionDate: string) => Promise<PriceBar[]>;
   loadChain?: (underlying: GammaUnderlying, sessionDate: string, spot: number) => Promise<GammaContract[] | null>;
   loadQuotes?: (legs: readonly QuoteLeg[], sessionDate: string) => Promise<Map<string, QuotePrint[]>>;
   nowMs?: () => number;
@@ -213,10 +217,9 @@ async function buildMissing(
   nowMs: () => number,
 ): Promise<GammaDay> {
   let next = day;
-  const names: GammaUnderlying[] = ["SPX", "QQQ"];
-  for (let i = 0; i < names.length; i++) {
+  for (let i = 0; i < GAMMA_UNDERLYINGS.length; i++) {
     if (deadline - nowMs() < 30_000) break;
-    const underlying = names[i];
+    const underlying = GAMMA_UNDERLYINGS[i];
     if (next.sets.some((row) => row.set === set && row.underlying === underlying && row.valid)) continue;
     const bars = await loadBars(underlying, day.date, deps);
     const target = set === 1 ? 9 * 60 + 45 : 12 * 60;
@@ -233,9 +236,33 @@ async function buildMissing(
       dataCloseMs: spotBar.closeMs,
       contracts: chain ?? [],
     });
+    if (underlying === "TQQQ" && !built.valid) {
+      const qqq = next.sets.find((row) => row.set === set && row.underlying === "QQQ" && row.valid);
+      if (qqq) {
+        next = storeSet(next, mapQqqSetToTqqq({
+          qqq,
+          own: built,
+          tqqqSpot: spotBar.c,
+          tqqqDataCloseMs: spotBar.closeMs,
+          builtAtMs: now.getTime(),
+          listedStrikes: listedStrikes(chain ?? [], day.date),
+        }));
+        continue;
+      }
+    }
     next = storeSet(next, built);
   }
   return next;
+}
+
+function listedStrikes(contracts: readonly GammaContract[], sessionDate: string): number[] {
+  const strikes = new Set<number>();
+  for (let i = 0; i < contracts.length; i++) {
+    const contract = contracts[i];
+    if (contract.expiration !== sessionDate || !keepBookRoot("TQQQ", contract.root)) continue;
+    strikes.add(contract.strike);
+  }
+  return Array.from(strikes);
 }
 
 function latestSpot(bars: readonly PriceBar[], nowMs: number, targetMinute: number): PriceBar | null {
@@ -257,11 +284,11 @@ async function rebuild(
   nowMs: () => number,
 ): Promise<GammaBook> {
   if (deadline - nowMs() < 20_000) return book;
-  const bars = {
-    SPX: await loadBars("SPX", day.date, deps),
-    QQQ: await loadBars("QQQ", day.date, deps),
-    TQQQ: await loadBars("TQQQ", day.date, deps),
-  };
+  const bars = emptyGammaBars();
+  for (let i = 0; i < GAMMA_UNDERLYINGS.length; i++) {
+    const name = GAMMA_UNDERLYINGS[i];
+    bars[name] = await loadBars(name, day.date, deps);
+  }
   const quotes = await loadQuotes(quoteLegs(day), day.date, deps);
   const sim = simulateDay({
     sessionDate: day.date,
@@ -291,7 +318,7 @@ function quoteLegs(day: GammaDay): QuoteLeg[] {
     if (!set.valid) continue;
     for (let j = 0; j < set.levels.length; j++) {
       const level = set.levels[j];
-      if (!level.tradable || level.nextShelf == null) continue;
+      if (!level.tradable || level.nextShelf == null || level.entrySkip) continue;
       const side = level.kind === "put-wall" ? "put" : "call";
       add(set.underlying, level.strike, side);
     }
@@ -359,7 +386,7 @@ export async function loadGammaView(day: string | null, include: ReadonlySet<str
     events: include.has("events") ? (stored?.events ?? []) : [],
     trades: stored?.trades ?? [],
     skips: stored?.skips ?? [],
-    bars: include.has("bars") ? (stored?.bars ?? { SPX: [], QQQ: [], TQQQ: [] }) : null,
+    bars: include.has("bars") ? (stored?.bars ?? emptyGammaBars()) : null,
     levelsBySource: levelsBySource(stored),
   };
 }
@@ -376,7 +403,7 @@ function levelsBySource(day: GammaDay | null): Record<string, GammaDay["sets"][n
   return out;
 }
 
-async function loadBars(symbol: "SPX" | "QQQ" | "TQQQ", sessionDate: string, deps?: GammaRunDeps): Promise<PriceBar[]> {
+async function loadBars(symbol: GammaUnderlying, sessionDate: string, deps?: GammaRunDeps): Promise<PriceBar[]> {
   if (deps?.loadBars) return deps.loadBars(symbol, sessionDate);
   return defaultBars(symbol, sessionDate);
 }
@@ -396,7 +423,7 @@ async function loadQuotes(legs: readonly QuoteLeg[], sessionDate: string, deps?:
   return defaultQuotes(legs, sessionDate);
 }
 
-async function defaultBars(symbol: "SPX" | "QQQ" | "TQQQ", sessionDate: string): Promise<PriceBar[]> {
+async function defaultBars(symbol: GammaUnderlying, sessionDate: string): Promise<PriceBar[]> {
   try {
     const from = nyWallTimeMs(sessionDate, 9, 30);
     if (from == null) return [];
@@ -410,7 +437,8 @@ async function defaultBars(symbol: "SPX" | "QQQ" | "TQQQ", sessionDate: string):
 
 async function defaultChain(underlying: GammaUnderlying, sessionDate: string, spot: number): Promise<GammaContract[] | null> {
   try {
-    const expirations = await ttOptionExpirations(underlying === "SPX" ? "SPX" : "QQQ");
+    const expirations = await ttOptionExpirations(underlying === "SPX" ? "SPX" : underlying);
+    const band = underlying === "TQQQ" ? TQQQ_LISTED_BAND : GAMMA_STRIKE_BAND;
     const wanted: Array<{ occ: string; streamer: string; contract: GammaContract }> = [];
     const seen = new Set<string>();
     for (let i = 0; i < expirations.length; i++) {
@@ -425,7 +453,7 @@ async function defaultChain(underlying: GammaUnderlying, sessionDate: string, sp
           const parsed = parseOccSymbol(occ);
           if (!parsed || parsed.expiration !== sessionDate) continue;
           if (!keepBookRoot(underlying, parsed.root)) continue;
-          if (!(spot > 0) || Math.abs(parsed.strike / spot - 1) > GAMMA_STRIKE_BAND + 1e-9) continue;
+          if (!(spot > 0) || Math.abs(parsed.strike / spot - 1) > band + 1e-9) continue;
           const streamer = streamerFromOcc(occ);
           if (!streamer || seen.has(streamer)) continue;
           seen.add(streamer);
@@ -470,7 +498,7 @@ async function defaultQuotes(legs: readonly QuoteLeg[], sessionDate: string): Pr
     const rows: Array<{ streamer: string; key: string }> = [];
     for (let i = 0; i < legs.length; i++) {
       const leg = legs[i];
-      const root = leg.underlying === "SPX" ? "SPXW" : "QQQ";
+      const root = leg.underlying === "SPX" ? "SPXW" : leg.underlying;
       const streamer = streamerFromOcc(occSymbol(root, leg));
       if (!streamer) continue;
       rows.push({ streamer, key: legKey(leg.underlying, leg.expiration, leg.strike, leg.putCall) });

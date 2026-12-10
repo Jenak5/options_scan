@@ -12,6 +12,7 @@ interface Level {
   set: number | null;
   tradable: boolean;
   nextShelf: number | null;
+  mappedPrice?: number | null;
 }
 
 interface Trade extends GammaAlertTrade {
@@ -55,6 +56,8 @@ interface SetRow {
   flip: number | null;
   spot: number;
   late: boolean;
+  basis?: string;
+  basisNote?: string | null;
 }
 
 interface View {
@@ -107,7 +110,7 @@ export function Gamma0dtePanel() {
     <section style={{ marginBottom: 28, padding: 16, border: "1px solid rgba(6,182,212,0.25)", borderRadius: 10, background: "rgba(6,182,212,0.04)" }}>
       <h2 style={{ margin: "0 0 6px", fontSize: 18 }}>Gamma 0DTE breaks (paper)</h2>
       <p style={{ margin: "0 0 12px", color: "#94a3b8", fontSize: 14 }}>
-        Paper only. No order is placed. A new entry buys one same-day call or put at the broken wall. In paper mode, the entry and the exit each send one Telegram message. Totals stay in this book.
+        Paper only. No order is placed. SPX, QQQ, SPY, and TQQQ each have their own levels and totals. A new entry buys one same-day call or put at the broken wall. In paper mode, the entry and the exit each send one Telegram message. Totals stay in this book.
       </p>
       {error ? <p style={{ color: "#f87171" }}>{error}</p> : null}
       {!view && !error ? <p style={{ color: "#94a3b8" }}>Loading the gamma book.</p> : null}
@@ -130,7 +133,7 @@ function Body({ view }: { view: View }) {
       <p style={{ margin: 0, color: "#94a3b8", fontSize: 13 }}>
         Fee schedule fetched {view.scheduleFetched}. One SPX contract ${money(view.fees.spxRoundTrip)} before SEC:
         commission {money(view.fees.spx.commission)}, clearing {money(view.fees.spx.clearing)}, ORF {money(view.fees.spx.orf)}, Cboe {money(view.fees.spx.cboe)}.
-        One QQQ contract {money(view.fees.qqqRoundTrip)} before SEC and the {money(view.fees.qqq.commissionCap)} commission cap:
+        One QQQ, SPY, or TQQQ contract {money(view.fees.qqqRoundTrip)} before SEC and the {money(view.fees.qqq.commissionCap)} commission cap:
         commission {money(view.fees.qqq.commission)}, clearing {money(view.fees.qqq.clearing)}, ORF {money(view.fees.qqq.orf)}.
         SEC {view.fees.secPerDollar} per dollar of the sale. FINRA TAF {view.fees.tafPerContractSold} per contract sold from {view.fees.tafStartsOn}.
       </p>
@@ -142,6 +145,7 @@ function Body({ view }: { view: View }) {
             {view.levelsBySource[source].map((level) => (
               <li key={`${level.underlying}-${level.kind}-${level.strike}-${level.set}`}>
                 {level.underlying} set {level.set ?? "—"} {level.kind} {level.strike} regime {level.regime}
+                {level.mappedPrice != null ? ` scaled ${level.mappedPrice.toFixed(2)}` : ""}
                 {level.nextShelf != null ? ` shelf ${level.nextShelf}` : ""}
                 {level.tradable ? "" : " score only"}
               </li>
@@ -154,9 +158,10 @@ function Body({ view }: { view: View }) {
         <ul style={{ margin: 0, paddingLeft: 18, fontSize: 14 }}>
           {view.sets.map((set) => (
             <li key={`${set.underlying}-${set.set}`}>
-              {set.underlying} set {set.set} {set.valid ? `spot ${set.spot} regime ${set.regime} walls ${set.callWall ?? "—"} / ${set.putWall ?? "—"} flip ${set.flip ?? "—"}` : `rejected: ${set.rejectReason}`}
+              {set.underlying} set {set.set}{set.basis === "qqq-mapped" ? " qqq-mapped" : ""} {set.valid ? `spot ${set.spot} regime ${set.regime} walls ${set.callWall ?? "—"} / ${set.putWall ?? "—"} flip ${set.flip ?? "—"}` : `rejected: ${set.rejectReason}`}
               {set.coverage != null ? ` coverage ${set.coverage.toFixed(1)}%` : ""}
               {set.late ? " late" : ""}
+              {set.basisNote ? <div style={{ color: "#94a3b8", fontSize: 13 }}>{set.basisNote}</div> : null}
             </li>
           ))}
         </ul>
