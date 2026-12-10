@@ -39,6 +39,8 @@ SPX, QQQ, and SPY levels come from each symbol's own same-day chain on the Tasty
 
 The scan calls the book on the existing 5-minute cron, before the AVWAP-only pause, inside its own try/catch. Builds are 9:45 AM and 12:00 PM New York. The day settles on the 3:55 PM and 4:00 PM New York fires.
 
+Replays: `app/lib/gamma0dteReplay.ts` holds SPY and TQQQ results for Dec 8 to Dec 10, 2026, replayed on Dec 10 with these same rules from the feed's open interest and 3-minute bid/ask candles. They show on the page as `replay (backfilled Dec 10)`, are not stored in the book, send no Telegram, and are not in the paper totals.
+
 Fees follow Tastytrade's schedule fetched 2026-12-07. One SPX contract is $2.44 round trip before SEC: $1.00 commission, $0.20 clearing, $0.04 ORF, $1.20 Cboe. One QQQ, SPY, or TQQQ contract is $1.24 before SEC and the $10 commission cap: $1.00 commission, $0.20 clearing, $0.04 ORF. SEC is charged on the sale. FINRA TAF starts 2027-01-01. SPXW uses the published SPX Cboe fee. That mapping, the rounded ORF, and the SEC charge on index sales are marked TODO in `app/lib/gamma0dteFees.ts`.
 
 A dry check after deploy, with the book still `off`, is `GET /api/cron?manual=true` with `Authorization: Bearer $CRON_SECRET`. The log line is `Gamma 0DTE: off (PAPER ONLY)`. Then `GET /api/gamma-0dte?day=2026-12-08&include=sets,events` with the health bearer. Dec 8 is eligible and tagged `firstLiveDay`. Set mode to `paper` only after that read works.
