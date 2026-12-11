@@ -541,7 +541,8 @@ function occSymbol(root: string, leg: QuoteLeg): string {
 /**
  * Gamma 0DTE v2 (fixed rules) paper book. Reads the live book's stored levels and bars, then simulates
  * the v2 entry and exit rules on them. It writes only its own document and never throws into the live run.
- * Today is always redone. A past day is redone until it is settled. One run does at most three days.
+ * Today is always redone. A past day is redone until it is settled. One run works through every
+ * missing past day, oldest first after today, and stops early only when under 20 seconds remain.
  */
 async function updateV2Safely(
   book: GammaBook,
@@ -574,8 +575,7 @@ async function updateV2(
   const candidates = book.days
     .filter((day) => day.date >= "2026-12-08" && day.date <= today && day.sets.some((set) => set.valid))
     .filter((day) => day.date === today || !v2.days.some((row) => row.date === day.date && row.settled))
-    .sort((a, b) => (a.date === today ? -1 : b.date === today ? 1 : b.date.localeCompare(a.date)))
-    .slice(0, 3);
+    .sort((a, b) => (a.date === today ? -1 : b.date === today ? 1 : a.date.localeCompare(b.date)));
   const results: V2Day[] = [];
   for (let i = 0; i < candidates.length; i++) {
     if (deadline - nowMs() < 20_000) break;
