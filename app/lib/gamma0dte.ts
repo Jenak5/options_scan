@@ -1354,7 +1354,7 @@ function runUnderlying(
   }
 }
 
-function tradeBlock(
+export function tradeBlock(
   block: string | null,
   active: LevelSet | null,
   level: GammaLevel,
@@ -1373,7 +1373,7 @@ function tradeBlock(
   return null;
 }
 
-function entrySet(sets: readonly LevelSet[], bar: PriceBar): LevelSet | null {
+export function entrySet(sets: readonly LevelSet[], bar: PriceBar): LevelSet | null {
   const clock = nyClock(bar.closeMs);
   if (!clock) return null;
   if (clock.minutes > NOON) {
@@ -1443,7 +1443,7 @@ function tryEntry(
   return { trade: managed.trade, skip: null };
 }
 
-function skipOf(level: GammaLevel, bar: PriceBar, reason: string): GammaSkip {
+export function skipOf(level: GammaLevel, bar: PriceBar, reason: string): GammaSkip {
   return {
     sessionDate: level.sessionDate,
     underlying: level.underlying,
@@ -1455,7 +1455,7 @@ function skipOf(level: GammaLevel, bar: PriceBar, reason: string): GammaSkip {
   };
 }
 
-function singleQuoteSkip(quote: { bid: number; ask: number } | null): string | null {
+export function singleQuoteSkip(quote: { bid: number; ask: number } | null): string | null {
   if (!quote) return "missing quote";
   if (quote.ask < quote.bid) return "crossed quote";
   if (!(quote.ask > 0) || (quote.ask - quote.bid) / quote.ask > GAMMA_MAX_QUOTE_WIDTH + 1e-9) return "long width";
@@ -1483,7 +1483,7 @@ export function legKey(underlying: GammaUnderlying, expiration: string, strike: 
   return `${underlying}|${expiration}|${strike}|${putCall}`;
 }
 
-function quoteAt(
+export function quoteAt(
   quotes: ReadonlyMap<string, readonly QuotePrint[]>,
   key: string,
   bars: readonly PriceBar[],
@@ -1561,7 +1561,7 @@ function manageOpen(
   };
 }
 
-function exitCredit(
+export function exitCredit(
   trade: GammaTrade,
   bars: readonly PriceBar[],
   index: number,
@@ -1616,7 +1616,7 @@ function markOption(
   return { ...trade, spreadMfe: best, spreadMae: worst };
 }
 
-function feeFor(trade: GammaTrade, longBid: number, sessionDate: string) {
+export function feeFor(trade: GammaTrade, longBid: number, sessionDate: string) {
   if (trade.structure === "spread") {
     return spreadFees({
       product: productFor(trade.underlying),

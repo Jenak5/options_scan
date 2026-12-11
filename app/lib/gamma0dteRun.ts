@@ -2,7 +2,8 @@ import { SCAN_TIME_BUDGET_MS } from "@/app/lib/scanHealth";
 import { fetchOptionCandles } from "@/app/lib/tastytradeCandles";
 import { ttGexFeed, ttOptionExpirations } from "@/app/lib/tastytradeMarket";
 import { parseOccSymbol, streamerFromOcc } from "@/app/lib/tastytradeMarketParse";
-import { readGammaBookText, updateGammaBook } from "@/app/lib/schwabStore";
+import { readGammaBookText, readGammaV2Text, updateGammaBook, updateGammaV2Book } from "@/app/lib/schwabStore";
+import { GAMMA_V2_ID, V2_RULES, emptyV2Book, parseV2Book, simulateV2Day, v2SkipCounts, v2Totals, type V2Book, type V2Day } from "@/app/lib/gamma0dteV2";
 import { newYorkDate } from "@/app/lib/flow";
 import { sendTelegramAlert } from "@/app/lib/telegram";
 import {
@@ -120,6 +121,7 @@ async function runBody(
   const settled = phase === "settle";
   book = await rebuild(replaceDay(book, day), day, settled, options.deps, deadline, nowMs);
   const saved = await saveBook(book, now);
+  const v2Note = await updateV2Safely(book, now, options.deps, deadline, nowMs);
   let telegramNote = "";
   if (saved.saved && saved.sends.length > 0) {
     try {
@@ -135,7 +137,7 @@ async function runBody(
   const trades = fresh?.trades.length ?? 0;
   const sets = fresh?.sets.filter((set) => set.valid).length ?? 0;
   return {
-    log: `Gamma 0DTE: ${book.mode} ${phase} sets ${sets} trades ${trades} ${PAPER_LINE}${telegramNote}`,
+    log: `Gamma 0DTE: ${book.mode} ${phase} sets ${sets} trades ${trades} ${PAPER_LINE}${telegramNote}${v2Note}`,
     saved: saved.saved,
   };
 }
@@ -304,7 +306,7 @@ async function rebuild(
   return replaceDay(book, next);
 }
 
-function quoteLegs(day: GammaDay): QuoteLeg[] {
+export function quoteLegs(day: GammaDay): QuoteLeg[] {
   const legs: QuoteLeg[] = [];
   const seen = new Set<string>();
   const add = (underlying: GammaUnderlying, strike: number, putCall: "call" | "put") => {
@@ -369,6 +371,7 @@ export async function loadGammaView(day: string | null, include: ReadonlySet<str
   sets: GammaDay["sets"] | GammaPublicView["sets"];
   events: GammaDay["events"];
   bars: GammaDay["bars"] | null;
+  v2: GammaV2View;
 }> {
   const text = await readGammaBookText();
   const book = parseGammaBook(text) ?? emptyGammaBook();
@@ -388,6 +391,7 @@ export async function loadGammaView(day: string | null, include: ReadonlySet<str
     skips: stored?.skips ?? [],
     bars: include.has("bars") ? (stored?.bars ?? emptyGammaBars()) : null,
     levelsBySource: levelsBySource(stored),
+    v2: await loadGammaV2View(),
   };
 }
 
@@ -418,7 +422,7 @@ async function loadChain(
   return defaultChain(underlying, sessionDate, spot);
 }
 
-async function loadQuotes(legs: readonly QuoteLeg[], sessionDate: string, deps?: GammaRunDeps): Promise<Map<string, QuotePrint[]>> {
+export async function loadQuotes(legs: readonly QuoteLeg[], sessionDate: string, deps?: GammaRunDeps): Promise<Map<string, QuotePrint[]>> {
   if (deps?.loadQuotes) return deps.loadQuotes(legs, sessionDate);
   return defaultQuotes(legs, sessionDate);
 }
@@ -532,4 +536,96 @@ function occSymbol(root: string, leg: QuoteLeg): string {
   const side = leg.putCall === "call" ? "C" : "P";
   const strike = Math.round(leg.strike * 1000).toString().padStart(8, "0");
   return `${root.padEnd(6, " ")}${year.slice(2)}${month}${day}${side}${strike}`;
+}
+
+/**
+ * Gamma 0DTE v2 (fixed rules) paper book. Reads the live book's stored levels and bars, then simulates
+ * the v2 entry and exit rules on them. It writes only its own document and never throws into the live run.
+ * Today is always redone. A past day is redone until it is settled. One run does at most three days.
+ */
+async function updateV2Safely(
+  book: GammaBook,
+  now: Date,
+  deps: GammaRunDeps | undefined,
+  deadline: number,
+  nowMs: () => number,
+): Promise<string> {
+  try {
+    return await updateV2(book, now, deps, deadline, nowMs);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message.slice(0, 80) : "failed";
+    return ` v2 failed: ${detail}`;
+  }
+}
+
+async function updateV2(
+  book: GammaBook,
+  now: Date,
+  deps: GammaRunDeps | undefined,
+  deadline: number,
+  nowMs: () => number,
+): Promise<string> {
+  if (book.mode === "off") return "";
+  const text = await readGammaV2Text();
+  const stored = parseV2Book(text);
+  if (text != null && text.trim() !== "" && stored == null) return " v2 unreadable";
+  const v2 = stored ?? emptyV2Book();
+  const today = newYorkDate(now);
+  const candidates = book.days
+    .filter((day) => day.date >= "2026-12-08" && day.date <= today && day.sets.some((set) => set.valid))
+    .filter((day) => day.date === today || !v2.days.some((row) => row.date === day.date && row.settled))
+    .sort((a, b) => (a.date === today ? -1 : b.date === today ? 1 : b.date.localeCompare(a.date)))
+    .slice(0, 3);
+  const results: V2Day[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    if (deadline - nowMs() < 20_000) break;
+    const day = candidates[i];
+    const bars = day.bars;
+    const quotes = await loadQuotes(quoteLegs(day), day.date, deps);
+    const sim = simulateV2Day({ sessionDate: day.date, sets: day.sets, bars, quotes, nowMs: Number.POSITIVE_INFINITY });
+    const settled = day.settled || day.date < today;
+    const noQuotes = quotes.size === 0;
+    if (noQuotes && settled) continue;
+    results.push({ date: day.date, settled: settled && !noQuotes, trades: sim.trades, skips: sim.skips });
+  }
+  if (results.length === 0) return " v2 idle";
+  const saved = await updateGammaV2Book((current) => {
+    const base = parseV2Book(current) ?? emptyV2Book();
+    const days = base.days.filter((row) => !results.some((r) => r.date === row.date));
+    for (let i = 0; i < results.length; i++) {
+      const prior = base.days.find((row) => row.date === results[i].date);
+      // A settled day stays as stored. Replays never rewrite it.
+      days.push(prior?.settled ? prior : results[i]);
+    }
+    days.sort((a, b) => a.date.localeCompare(b.date));
+    return JSON.stringify({ ...base, updatedAt: now.toISOString(), days });
+  });
+  const trades = results.reduce((sum, row) => sum + row.trades.length, 0);
+  return saved ? ` v2 days ${results.length} trades ${trades}` : " v2 not saved";
+}
+
+export interface GammaV2View {
+  id: string;
+  name: string;
+  rules: readonly string[];
+  updatedAt: string | null;
+  days: V2Day[];
+  totals: ReturnType<typeof v2Totals>;
+  skips: Record<string, number>;
+  note: string;
+}
+
+export async function loadGammaV2View(): Promise<GammaV2View> {
+  const parsed = parseV2Book(await readGammaV2Text());
+  const book: V2Book = parsed ?? emptyV2Book();
+  return {
+    id: GAMMA_V2_ID,
+    name: "Gamma 0DTE v2: fixed rules (paper)",
+    rules: V2_RULES,
+    updatedAt: book.updatedAt,
+    days: book.days,
+    totals: v2Totals(book),
+    skips: v2SkipCounts(book),
+    note: "Paper only. Sits beside the live book and reads its levels. Not part of the live totals. Days before this book went live are replayed from the live book's stored levels and the day's recorded option prices.",
+  };
 }
