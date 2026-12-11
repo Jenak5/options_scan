@@ -84,6 +84,34 @@ interface View {
   sets: SetRow[];
   note: string;
   replays?: ReplayView;
+  v2?: V2View;
+}
+
+interface V2Trade {
+  id: string;
+  underlying: string;
+  kind: string;
+  longStrike: number;
+  shortStrike: number;
+  stopLine: number;
+  contracts: number;
+  entryCloseMs: number;
+  entryDebit: number;
+  exitCloseMs: number | null;
+  exitCredit: number | null;
+  exitReason: string | null;
+  fees: number | null;
+  pnl: number | null;
+}
+
+interface V2View {
+  name: string;
+  rules: string[];
+  note: string;
+  updatedAt: string | null;
+  totals: Array<{ underlying: string; trades: number; wins: number; losses: number; pnl: number }>;
+  skips: Record<string, number>;
+  days: Array<{ date: string; settled: boolean; trades: V2Trade[]; skips: Array<{ underlying: string; strike: number; reason: string; closeMs: number }> }>;
 }
 
 interface ReplayTrade {
@@ -222,6 +250,7 @@ function Body({ view }: { view: View }) {
           </li>
         ))}
       </ul>
+      {view.v2 ? <V2Section v2={view.v2} /> : null}
       {view.replays ? <Replays replays={view.replays} /> : null}
     </div>
   );
@@ -254,6 +283,49 @@ function Replays({ replays }: { replays: ReplayView }) {
               </li>
             ))}
             {day.skips.length > 0 ? <li style={{ color: "#94a3b8" }}>Skips: {day.skips.map((skip) => `${skip.underlying} ${skip.strike} ${skip.reason} ${skip.at} CT`).join("; ")}</li> : null}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ct(ms: number | null): string {
+  if (ms == null) return "—";
+  return new Intl.DateTimeFormat("en-US", { timeZone: "America/Chicago", hour: "numeric", minute: "2-digit" }).format(new Date(ms));
+}
+
+function V2Section({ v2 }: { v2: V2View }) {
+  const all = v2.totals.find((row) => row.underlying === "ALL");
+  const days = v2.days.slice().sort((a, b) => b.date.localeCompare(a.date));
+  return (
+    <div style={{ borderTop: "1px solid rgba(148,163,184,0.3)", paddingTop: 10 }}>
+      <h3 style={{ margin: "0 0 4px", fontSize: 15 }}>{v2.name}</h3>
+      <p style={{ margin: "0 0 8px", color: "#fbbf24", fontSize: 13 }}>{v2.note}</p>
+      <h4 style={{ margin: "0 0 4px", fontSize: 14 }}>Rules</h4>
+      <ol style={{ margin: "0 0 8px", paddingLeft: 20, fontSize: 14 }}>
+        {v2.rules.map((rule) => <li key={rule}>{rule}</li>)}
+      </ol>
+      <p style={{ margin: "0 0 8px", fontSize: 14 }}>
+        {all ? `${all.trades} trades, ${all.wins} wins, ${all.losses} losses, P&L ${money(all.pnl)}` : "No trades yet."}
+        {v2.totals.filter((row) => row.underlying !== "ALL" && row.trades > 0).map((row) => ` | ${row.underlying}: ${row.trades} trades, ${money(row.pnl)}`).join("")}
+      </p>
+      {Object.keys(v2.skips).length > 0 ? (
+        <p style={{ margin: "0 0 8px", color: "#94a3b8", fontSize: 13 }}>
+          Turned away: {Object.entries(v2.skips).map(([reason, count]) => `${reason} ${count}`).join(", ")}
+        </p>
+      ) : null}
+      {days.length === 0 ? <p style={{ margin: 0, fontSize: 14 }}>No v2 days stored yet. The next scan fills Dec 8 to today.</p> : null}
+      {days.map((day) => (
+        <div key={day.date} style={{ marginBottom: 8, fontSize: 14 }}>
+          <div style={{ color: "#67e8f9" }}>{day.date}{day.settled ? "" : " (open)"}</div>
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {day.trades.length === 0 ? <li>No v2 trades.</li> : day.trades.map((trade) => (
+              <li key={trade.id}>
+                {trade.underlying} {trade.kind} {trade.longStrike} × {trade.contracts} in {ct(trade.entryCloseMs)} CT at {trade.entryDebit.toFixed(2)}, stop line {trade.stopLine.toFixed(2)}, target {trade.shortStrike}, out {ct(trade.exitCloseMs)} CT at {trade.exitCredit?.toFixed(2) ?? "—"} ({trade.exitReason ?? "open"}), P&L {trade.pnl == null ? "—" : money(trade.pnl)}
+              </li>
+            ))}
+            {day.skips.length > 0 ? <li style={{ color: "#94a3b8" }}>Skips: {day.skips.map((skip) => `${skip.underlying} ${skip.strike} ${skip.reason} ${ct(skip.closeMs)} CT`).join("; ")}</li> : null}
           </ul>
         </div>
       ))}
