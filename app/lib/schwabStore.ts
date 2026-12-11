@@ -26,6 +26,7 @@ import {
   SCHWAB_BLOB_EOD_FLOW_PATH,
   SCHWAB_BLOB_GEX_PATH,
   SCHWAB_BLOB_GAMMA_0DTE_PATH,
+  SCHWAB_BLOB_GAMMA_V2_PATH,
   SCHWAB_BLOB_AVWAP_REPEAT_PATH,
   SCHWAB_BLOB_AVWAP_TRIAL_PATH,
   SCHWAB_BLOB_SCAN_PAUSE_PATH,
@@ -107,6 +108,8 @@ const AVWAP_TRIAL_KEY = "oes:avwap:trial";
 const SCAN_PAUSE_KEY = "oes:scan:pause";
 const SCANNER_FOCUS_KEY = "oes:scan:focus";
 const GAMMA_0DTE_BOOK_KEY = "oes:paper:gamma-0dte";
+const GAMMA_V2_BOOK_KEY = "oes:paper:gamma-0dte-v2";
+let gammaV2Memory: string | null = null;
 const TELEGRAM_MUTE_KEY = "oes:telegram:mute";
 const BLOB_WRITE_ATTEMPTS = 4;
 const JSON_CONDITIONAL_ATTEMPTS = 3;
@@ -1160,6 +1163,69 @@ export async function updateGammaBook(change: (current: string | null) => string
   try {
     await kvCommand(["SET", GAMMA_0DTE_BOOK_KEY, next]);
     await clearStoreFailure("gamma-0dte");
+    return true;
+  } catch (err) {
+    await recordStoreFailure("gamma-0dte", "write", err);
+    return false;
+  }
+}
+
+/**
+ * Gamma 0DTE v2 (fixed rules) paper book. A separate document so the live book is never touched.
+ * Same storage kind as the live book. Not an order and not a Telegram send.
+ */
+export async function readGammaV2Text(): Promise<string | null> {
+  const kind = resolveStoreKind();
+  if (kind === "unconfigured") return null;
+  if (kind === "memory") return gammaV2Memory;
+  if (kind === "blob") {
+    const token = blobToken();
+    if (!token) return null;
+    const read = await readBlobJson(SCHWAB_BLOB_GAMMA_V2_PATH, token);
+    if (read.state === "error") {
+      await recordStoreFailure("gamma-0dte", "read", read.error);
+      return null;
+    }
+    if (read.state !== "ok") return null;
+    return read.text;
+  }
+  try {
+    const raw = await kvCommand(["GET", GAMMA_V2_BOOK_KEY]);
+    return typeof raw === "string" && raw.length > 0 ? raw : null;
+  } catch (err) {
+    await recordStoreFailure("gamma-0dte", "read", err);
+    return null;
+  }
+}
+
+export async function updateGammaV2Book(change: (current: string | null) => string): Promise<boolean> {
+  const kind = resolveStoreKind();
+  if (kind === "unconfigured") return false;
+  const guarded = (current: string | null): string | null => {
+    if (!hasJsonArray(current, "days")) return null;
+    const next = change(current);
+    if (!hasJsonArray(next, "days")) return null;
+    return next;
+  };
+  if (kind === "memory") {
+    const next = guarded(gammaV2Memory);
+    if (next == null) return false;
+    gammaV2Memory = next;
+    return true;
+  }
+  if (kind === "blob") return writeBlobJson(SCHWAB_BLOB_GAMMA_V2_PATH, "gamma-0dte", "Gamma 0DTE v2 book", guarded);
+  let current: string | null;
+  try {
+    const raw = await kvCommand(["GET", GAMMA_V2_BOOK_KEY]);
+    current = typeof raw === "string" && raw.length > 0 ? raw : null;
+  } catch (err) {
+    await recordStoreFailure("gamma-0dte", "read", err);
+    return false;
+  }
+  const next = guarded(current);
+  if (next == null) return false;
+  try {
+    await kvCommand(["SET", GAMMA_V2_BOOK_KEY, next]);
     return true;
   } catch (err) {
     await recordStoreFailure("gamma-0dte", "write", err);

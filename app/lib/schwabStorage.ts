@@ -91,6 +91,7 @@ export const SCHWAB_BLOB_GEX_PATH = "schwab/gex.json";
 
 /** Private blob for the Gamma 0DTE paper book. Not the AVWAP book and not a token. */
 export const SCHWAB_BLOB_GAMMA_0DTE_PATH = "schwab/gamma-0dte-book.json";
+export const SCHWAB_BLOB_GAMMA_V2_PATH = "schwab/gamma-0dte-v2-book.json";
 
 /** Private blob for AVWAP trade-open alerts waiting on an acknowledgement. Not a token. */
 export const SCHWAB_BLOB_AVWAP_REPEAT_PATH = "schwab/avwap-repeat.json";
