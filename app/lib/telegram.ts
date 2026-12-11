@@ -7,6 +7,21 @@ const TG_API = "https://api.telegram.org/bot";
 /** Telegram's retry_after is in seconds. Never wait longer than this on one 429. */
 export const TELEGRAM_RETRY_CAP_MS = 15_000;
 
+/**
+ * Master switch. TELEGRAM_ALERTS_OFF=1 stops every Telegram chat message, every category
+ * (other, avwap, system), including Got it button sends and message edits.
+ * The bot token and webhook stay as they are. Remove the variable, or set it to 0, and redeploy to turn alerts back on.
+ */
+export function telegramAlertsOff(env: Record<string, string | undefined> = process.env): boolean {
+  return (env.TELEGRAM_ALERTS_OFF ?? "").trim() === "1";
+}
+
+function logAlertsOff(kind: string, message: string): void {
+  const plain = message.replace(/<[^>]*>/g, " ");
+  const line = plain.split("\n").map((part) => part.trim()).find((part) => part.length > 0) ?? "";
+  console.info(`Telegram alerts off (TELEGRAM_ALERTS_OFF=1), skipped ${kind}: ${line.replace(/\s+/g, " ").slice(0, 180)}`);
+}
+
 export function telegramConfigured(): boolean {
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim() ?? "";
   const chatId = process.env.TELEGRAM_CHAT_ID?.trim() ?? "";
@@ -36,6 +51,11 @@ export interface TelegramSendResult {
  * Does not change sendTelegramAlert.
  */
 export async function sendTelegramAlertWithButton(message: string, callbackData: string): Promise<TelegramSendResult> {
+  if (telegramAlertsOff()) {
+    logAlertsOff("button send", message);
+    // Handled, so repeat claims are recorded instead of retried every minute.
+    return { ok: true, messageId: null };
+  }
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!telegramConfigured() || !token || !chatId) {
@@ -56,6 +76,10 @@ export async function sendTelegramAlertWithButton(message: string, callbackData:
 export async function editTelegramMessage(messageId: number, text: string): Promise<boolean> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
+  if (telegramAlertsOff()) {
+    logAlertsOff("message edit", text);
+    return true;
+  }
   if (!telegramConfigured() || !token || !chatId || !Number.isInteger(messageId)) return false;
   const body = JSON.stringify({
     chat_id: chatId,
@@ -157,6 +181,11 @@ export function publicAppOrigin(): string {
  * A muted other message returns true so callers treat it as handled.
  */
 export async function sendTelegramAlert(message: string, category: TelegramCategory = "other"): Promise<boolean> {
+  if (telegramAlertsOff()) {
+    logAlertsOff(category, message);
+    // Handled, like a muted message, so callers keep saving and do not log a send failure.
+    return true;
+  }
   if (category === "other" && process.env.TELEGRAM_MUTE_OTHER !== "0") {
     const { allowOtherTelegram } = await import("@/app/lib/telegramMuteJob");
     const allowed = await allowOtherTelegram(message);
